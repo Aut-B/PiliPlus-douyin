@@ -385,6 +385,8 @@ private final class PipSession: NSObject {
   /// `startPictureInPicture()` 已调用、但还没收到 DidStart/DidStop 的过渡期。
   /// 这段时间必须满帧供片，否则起小窗的动画会卡。
   private var pipStartRequested = false
+  /// 启动失败后自动补一次期间为真，避免失败回调连环重试。
+  private var startRetryScheduled = false
   private var stopRequested = false
   private var restoring = false
   /// Whether to leave the app once PiP has started, see `start()`.
@@ -2016,6 +2018,7 @@ extension PipSession: AVPictureInPictureControllerDelegate {
     // 保证此后 frameAvailable 不再走 idle 节流。
     isActive = true
     pipStartRequested = false
+    startRetryScheduled = false
     startFrameHealthTimer()
     // WillStart 可能在自动进入时被整段跳过，这里再取一次基线，
     // 否则 DidStop 的 throttleDropsDuringPip 会把预热期的丢帧也算进来。
@@ -2053,6 +2056,34 @@ extension PipSession: AVPictureInPictureControllerDelegate {
     backgroundOnStart = false
     stopFrameHealthTimer(emitSnapshot: true)
     PipTrace.log("FAILED to start: \(error.localizedDescription)")
+    // 真机 diag 里「Failed to start picture in picture」出现过两次、用户再点一次才成：
+    // AVKit 在过渡期/纹理刚换完时会偶发拒绝启动。这里自动补一次，仍失败才报错。
+    if !startRetryScheduled, hasFrame, textureId != 0,
+      controller.isPictureInPicturePossible
+    {
+      startRetryScheduled = true
+      PipTrace.log("FAILED to start: retry once in 400ms")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+        guard let self else { return }
+        self.startRetryScheduled = false
+        guard !self.isActive, self.hasFrame, self.textureId != 0,
+          self.controller.isPictureInPicturePossible
+        else {
+          self.reportStartFailure(error)
+          return
+        }
+        PipTrace.log("retry: startPictureInPicture (2nd attempt)")
+        self.pendingStart = false
+        self.pipStartRequested = true
+        self.controller.startPictureInPicture()
+      }
+      return
+    }
+    reportStartFailure(error)
+  }
+
+  /// 重试也用不上时的统一失败出口（只报一次，避免 Dart 侧重复弹提示）。
+  private func reportStartFailure(_ error: Error) {
     sendEvent("onStateChanged", ["active": false, "error": error.localizedDescription])
     DispatchQueue.main.async { [weak self] in self?.onStop?() }
   }
