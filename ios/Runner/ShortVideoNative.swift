@@ -1719,8 +1719,20 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       let pickedURL = ShortVideoPlayResolver.pick(text)
       let pickedURI = ShortVideoPlayResolver.pickPlayURI(text)
       let lower = text.lowercased()
-      let login = lower.contains("captcha") || lower.contains("verify-center")
-        || lower.contains("passport")
+      // 排查发现：整段网页文本里只要出现 "passport"，就被判成登录墙——
+      // 抖音/TikTok 分享页内嵌的 passport 脚本与配置到处都是，已登录也会
+      // 落到「需要登录网页后才能解析」。这里只认真实登录/验证墙特征，
+      // 不再用裸 "passport" 这种整页级子串。
+      let login = lower.contains("captcha")
+        || lower.contains("verify-center")
+        || lower.contains("verify_center")
+        || lower.contains("passport/web/login")
+        || lower.contains("passport/login")
+        || lower.contains("安全验证")
+        || lower.contains("访问频繁")
+        || lower.contains("访问过于频繁")
+        || lower.contains("登录后查看")
+        || lower.contains("登录后才能")
       DispatchQueue.main.async {
         guard !self.finished else { return }
         self.meta.merge(parsedMeta)
@@ -1775,9 +1787,21 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     ) { [weak self] value, _ in
       guard let self = self, !self.finished else { return }
       guard let text = value as? String else { return }
-      let lower = text.lowercased()
-      if lower.contains("login") || lower.contains("passport")
-        || lower.contains("signin") || text.contains("登录") {
+      // 只认 URL 的登录路由或标题本身就是登录/验证墙。
+      // 之前用 href 里任意 "login"/"passport" 子串，分享链接的查询参数、
+      // 跳转脚本都会命中，导致已登录也报「需要登录网页后才能解析」。
+      let lines = text.split(separator: "\n", maxSplits: 1).map(String.init)
+      let href = (lines.first ?? "").lowercased()
+      let title = (lines.count > 1 ? lines[1] : "").lowercased()
+      let wallHref = href.contains("/login")
+        || href.contains("passport/web/login")
+        || href.contains("verify-center")
+        || href.contains("captcha")
+      let wallTitle = title.contains("登录")
+        || title.contains("log in")
+        || title.contains("sign in")
+        || title.contains("安全验证")
+      if wallHref || wallTitle {
         self.loginDetected = true
       }
     }
