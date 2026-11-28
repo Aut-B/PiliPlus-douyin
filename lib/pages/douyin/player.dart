@@ -23,6 +23,7 @@ import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
+import 'package:PiliPlus/services/shutdown_timer_service.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:audio_service/audio_service.dart' show MediaControl;
 import 'package:flutter/material.dart';
@@ -5054,6 +5055,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _PlayerPanel.rotateFlip => _rotateFlipPanelBody(),
       _PlayerPanel.title => _titlePanelBody(),
       _PlayerPanel.playMode => _playModePanelBody(),
+      _PlayerPanel.timedShutdown => _timedShutdownPanelBody(),
     };
     return Positioned.fill(
       child: Stack(
@@ -5580,6 +5582,65 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     );
   }
 
+  /// 定时关闭面板（页内）：跟 B 站播放页共用同一个倒计时服务，
+  /// 到点由服务回调本页播放器暂停。
+  Widget _timedShutdownPanelBody() {
+    const presets = <int>[1, 3, 5, 10, 15, 30, 60];
+    final deadline = shutdownTimerService.deadline;
+    final remain = deadline == null ? null : deadline.difference(DateTime.now());
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _sheetHeader('定时关闭'),
+          if (remain != null && remain.inSeconds > 0)
+            _sheetTile(
+              icon: Icons.timer_outlined,
+              title: '剩余 ${_formatShutdownRemain(remain)} · 到点自动暂停',
+              onTap: _cancelTimedShutdown,
+            ),
+          for (final minutes in presets)
+            _sheetTile(
+              icon: Icons.hourglass_bottom,
+              title: '$minutes 分钟后暂停',
+              onTap: () => _startTimedShutdown(minutes),
+            ),
+          if (shutdownTimerService.isActive)
+            _sheetTile(
+              icon: Icons.timer_off_outlined,
+              title: '取消定时关闭',
+              onTap: _cancelTimedShutdown,
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _startTimedShutdown(int minutes) {
+    // 让服务到点调本页播放器，而不是去拿 B 站的 PlPlayerController。
+    shutdownTimerService.onPause = () {
+      unawaited(_player.pause());
+    };
+    shutdownTimerService.isPlaying = () => _player.playerStatus.isPlaying;
+    shutdownTimerService.startForPage(minutes);
+    setState(() {});
+    _closePanel();
+  }
+
+  void _cancelTimedShutdown() {
+    shutdownTimerService.reset();
+    setState(() {});
+    _closePanel();
+  }
+
+  String _formatShutdownRemain(Duration d) {
+    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final m = total ~/ 60;
+    final s = total % 60;
+    return m > 0 ? '$m 分 $s 秒' : '$s 秒';
+  }
+
   /// 画质：接口没有档位，只显示打开面板时读到的实际分辨率。
   ///
   /// 不伪造「默认/高清/超清」这类档位：收藏接口只返回一条播放地址，
@@ -5782,6 +5843,16 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         mainAxisSize: MainAxisSize.min,
         children: [
           _sheetHeader('更多设置'),
+          // 定时关闭：和 B 站播放页共用 shutdownTimerService，到点暂停本页播放。
+          // 走页内面板而不是弹层路由——本页是 Get.to 推进来的，弹层在 iOS 上不可见。
+          _sheetTile(
+            icon: Icons.hourglass_top_outlined,
+            title: '定时关闭',
+            subtitle: shutdownTimerService.isActive
+                ? '进行中 · 到点自动暂停'
+                : '到点自动暂停播放',
+            onTap: () => _openPanel(_PlayerPanel.timedShutdown),
+          ),
           // 低频动作收在这里，不另起一套入口。
           for (final action in _overflowActions()) _actionSheetTile(action),
           SwitchListTile(
@@ -5971,6 +6042,7 @@ enum _PlayerPanel {
   rotateFlip,
   title,
   playMode,
+  timedShutdown,
 }
 
 /// 一次评论抓取的结果。缓存与面板共用同一份，避免两边对「空/失败」

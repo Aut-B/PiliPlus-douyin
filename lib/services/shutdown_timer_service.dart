@@ -62,6 +62,16 @@ class ShutdownTimerService {
     _durationInMinutes = durationInMinutes;
   }
 
+  /// 供 B 站以外的播放页（抖音 / 混播）复用同一套定时关闭。
+  ///
+  /// 调用方要先设好 [onPause] 和 [isPlaying]，到点暂停当前页的播放器。
+  /// 与 B 站播放页共用同一个实例，两页不会各跑一个倒计时。
+  void startForPage(int durationInMinutes) {
+    _shutdownType = .pause;
+    _waitUntilCompleted = false;
+    _startShutdownTimer(durationInMinutes);
+  }
+
   void _startShutdownTimer(int durationInMinutes) {
     reset(durationInMinutes);
     if (durationInMinutes == 0) {
