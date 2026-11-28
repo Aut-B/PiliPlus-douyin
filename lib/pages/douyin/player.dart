@@ -277,6 +277,15 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 不能无限叠加和播放抢 CPU。面板手动打开不受这个限制。
   static const int _maxCommentPrefetchInFlight = 3;
 
+  /// 评论预取连续失败后的冷却时间。
+  ///
+  /// 失败一次要 20~26 秒（原生开离屏网页抓接口），连播时每条都重开一次，
+  /// 6S 上 WKWebView 叠加会把整个 App 拖慢——071943 那份 diag 里就有 4 条
+  /// 26 秒的 network 失败。两次连败后暂停自动预取，点开面板仍会即时抓。
+  static const int _commentPrefetchCooldownMs = 3 * 60 * 1000;
+  int _commentPrefetchFailStreak = 0;
+  int _commentPrefetchCooldownUntilMs = 0;
+
   /// 首屏只取第一页，先让用户看到约 20 条，不再等全量。
   static const int _commentsFirstPageLimit = 20;
 
@@ -1035,6 +1044,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
               'index': target,
               'oldTextureId': oldTextureId,
               'error': '$error',
+              'async': true,
             },
           );
           DiagProbe.event('switch-blocked', <String, Object?>{
@@ -1070,6 +1080,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
           extra: <String, Object?>{
             'index': target,
             'oldTextureId': oldTextureId,
+            'async': true,
           },
         );
         if (!mounted || _disposed || _leaving || session != _openSession) {
@@ -1126,7 +1137,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'open',
         'setDataSource',
         sourceSw,
-        extra: <String, Object?>{'index': target, 'local': media.isLocal},
+        extra: <String, Object?>{
+          'index': target,
+          'local': media.isLocal,
+          'async': true,
+        },
       );
       // 切条复用同一个 FlutterTexture 时 same=YES；这条用来证明没有因为
       // 换源把整页 texture 重建掉。
@@ -1152,7 +1167,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'open',
         'play',
         playSw,
-        extra: <String, Object?>{'index': target},
+        extra: <String, Object?>{'index': target, 'async': true},
       );
       if (!mounted || _disposed || _leaving || session != _openSession) {
         return;
@@ -1273,6 +1288,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 主 isolate 计时探针：一次同步工作超过 50ms 就写一条 `ui-block`，
   /// 让下一份诊断包直接指出是 open / position / gesture 哪一段堵住。
   ///
+  /// 注意 `extra['async'] = true` 的那几条（release-texture / setDataSource /
+  /// play）：它们计的是 `await` 的墙钟时间，包含在解码器/文件 I/O 上等待的
+  /// 时间，**不是主线程被同步代码堵住**。统计「堵了多久」时必须把它们分开，
+  /// 否则会把切条的正常等待算成卡顿。
+  ///
   /// [throttleMs] 用于 position/gesture 这种每秒会回调多次的阶段，
   /// 避免持续卡顿时同一条事件把日志刷爆；open 各阶段每次只发生一次，
   /// 默认不限流。
@@ -1329,7 +1349,12 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     );
     // 回调本身很快，但两次回调间隔很大，说明主 isolate 在此之前被整块
     // 占住了。这条不能按 50ms 的同步耗时判断，单独记 gap。
-    if (gapMs > 1000) {
+    //
+    // 只在真正播放中记录：切条/open 等待、暂停、缓冲期间本来就没有 position
+    // 回调，那段时间不是主线程被堵。071943 里最大那条 14.1s 就落在一次
+    // open-seq 上（开流等了 14.2s），却让「累计堵 177 秒」这个数被误读。
+    final buffering = _player.isBuffering.value;
+    if (gapMs > 1000 && isPlaying && !buffering) {
       final now = DateTime.now().millisecondsSinceEpoch;
       final last = _uiBlockLoggedAt['position:gap'] ?? 0;
       if (now - last >= 1000) {
@@ -4749,6 +4774,22 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       });
       return;
     }
+    // 连败冷却：失败要开一次离屏网页、等 20~26 秒，连播时每条都重试只会
+    // 把 6S 拖死。冷却期内不自动预取，用户点开评论区仍会立刻走 _ensureComments。
+    final cooldownLeftMs =
+        _commentPrefetchCooldownUntilMs - DateTime.now().millisecondsSinceEpoch;
+    if (cooldownLeftMs > 0) {
+      DiagProbe.event('comments-prefetch', <String, Object?>{
+        'key': key,
+        'hit': false,
+        'elapsedMs': 0,
+        'count': null,
+        'state': 'skip-cooldown',
+        'source': source,
+        'cooldownLeftMs': cooldownLeftMs,
+      });
+      return;
+    }
     if (_commentRequests.length >= _maxCommentPrefetchInFlight) {
       DiagProbe.event('comments-prefetch', <String, Object?>{
         'key': key,
@@ -4940,6 +4981,20 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         if (page.list.isNotEmpty || page.error == 'empty') {
           _commentCache[key] = page;
           _trimCommentCache();
+        }
+        // 失败（网络/风控）累加连败；成功或确认无评论则清零。
+        final failed =
+            page.list.isEmpty && page.error.isNotEmpty && page.error != 'empty';
+        if (failed) {
+          _commentPrefetchFailStreak++;
+          if (_commentPrefetchFailStreak >= 2) {
+            _commentPrefetchCooldownUntilMs =
+                DateTime.now().millisecondsSinceEpoch +
+                _commentPrefetchCooldownMs;
+          }
+        } else {
+          _commentPrefetchFailStreak = 0;
+          _commentPrefetchCooldownUntilMs = 0;
         }
       }
       DiagProbe.event('comments-prefetch', <String, Object?>{

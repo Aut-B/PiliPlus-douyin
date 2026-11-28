@@ -917,6 +917,15 @@ abstract final class DiagProbe {
     probeOnce('export');
     // 先把缓冲里的最后几行落盘，否则刚写的事件会漏出诊断包。
     await flush();
+    // 导出前强制补跑一次 rootscan。071943 那份包里 rootscan.json 还是
+    // 23:05 的 144 旧文件：只有播放页那条导出路径会先跑 PiliRootScan，
+    // 从抖音列表页导出时就把 Documents 里的旧文件原样打进了包，结果被
+    // 当成「用户还在 144」。放在这里，任何入口导出的包都是当前 build。
+    try {
+      await PiliRootScan.run().timeout(const Duration(seconds: 8));
+    } catch (_) {
+      // 补跑失败也继续导出，下面的新鲜度检查会把过期的旧文件剔掉。
+    }
     File? zipFile;
     try {
       final dir = await _docDir();
@@ -929,6 +938,18 @@ abstract final class DiagProbe {
       ]) {
         final file = File('${dir.path}/$name');
         if (!file.existsSync() || file.lengthSync() == 0) continue;
+        if (name == PiliRootScan.fileName) {
+          // 补跑没成功时宁可不出这份数据，也别把旧 build 的 rootscan
+          // 混进包——它带着 app.build，混进来就会误判实际安装版本。
+          final age = DateTime.now().difference(file.statSync().modified);
+          if (age.inMinutes > 5) {
+            DiagProbe.event('rootscan-stale-skipped', <String, Object?>{
+              'ageMinutes': age.inMinutes,
+            });
+            await flush();
+            continue;
+          }
+        }
         entries.add(<String, String>{'name': name, 'path': file.path});
       }
       if (entries.isEmpty) return null;
