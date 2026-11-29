@@ -1039,15 +1039,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         // 才真正终止 mpv，所以拆旧前先暂停解码，别把「最后几帧的排队」算进
         // release；同时把旧实例状态记下来，下一份 diag 按慢/快分组对比。
         _diagReleaseDetail(fromIndex);
-        final pauseSw = Stopwatch()..start();
-        try {
-          await _player.pause(notify: false);
-        } catch (_) {}
-        pauseSw.stop();
-        DiagProbe.event('release-pause', <String, Object?>{
-          'index': fromIndex,
-          'ms': pauseSw.elapsedMilliseconds,
-        });
+        // 155：撤掉 152 的「拆旧前先 pause」。153 实测出现「假播放」回归
+        // （画面停住但按钮显示在播，双击暂停再播才动），而 151 的数据已显示
+        // release-texture 本来就快（最大 398ms），这一 pause 收益为零、还引入
+        // 状态串条风险，直接删掉。
         final releaseSw = Stopwatch()..start();
         DiagProbe.openPhase('release-texture');
         _detachPlayerListeners();
@@ -1180,10 +1175,41 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       // `playIfExists()`，只有 B 站视频页 / 直播页注册了那个回调。
       // 抖音页没有注册，只加载不会真正播放，这里在确认数据源就绪后
       // 显式起播；首条和自动切出的下一条都会经过这里。
-      if (_player.dataStatus.value != DataStatus.loaded) return;
+      // 153 实测回归：切条后偶发「假播放」——新 player 已建好，但 dataStatus
+      // 没到 loaded 就直接 return，play() 从未执行；而 setDataSource 用的是
+      // play:false，于是画面停在首帧，_isPlaying 仍旧是上一条的 true。
+      // 改成最多等 1.2 秒拿 loaded，然后一定起播，并按 mpv 真实 pause 状态校验。
+      if (_player.dataStatus.value != DataStatus.loaded) {
+        final deadline = DateTime.now().add(
+          const Duration(milliseconds: 1200),
+        );
+        while (_player.dataStatus.value != DataStatus.loaded &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          if (!mounted || _disposed || _leaving || session != _openSession) {
+            return;
+          }
+        }
+        DiagProbe.event('play-wait-loaded', <String, Object?>{
+          'index': target,
+          'dataStatus': _player.dataStatus.value.name,
+        });
+        if (_player.dataStatus.value != DataStatus.loaded) return;
+      }
       DiagProbe.openPhase('play');
       final playSw = Stopwatch()..start();
       await _player.play();
+      // 校验 mpv 真的在播：controller.playerStatus 会被 play() 无条件置成
+      // playing，不能拿它判断；必须读 mpv 的 pause 属性。
+      var pausedProp = _mpvProp('pause');
+      if (pausedProp == 'yes') {
+        DiagProbe.event('play-retry', <String, Object?>{'index': target});
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        await _player.play();
+        pausedProp = _mpvProp('pause');
+      }
+      // UI 的播放状态跟 mpv 实际状态对齐：还停着就如实显示暂停，别显示「在播」。
+      _isPlaying.value = pausedProp != 'yes';
       playSw.stop();
       _diagUiBlock(
         'open',
