@@ -346,6 +346,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   String _watchdogKey = '';
   int _watchdogStartedAtMs = 0;
   bool _watchdogGraceUsed = false;
+  /// 直通硬解首帧「解码预热宽限」是否已用过（每次挂看门狗复位）。
+  bool _watchdogDecoderGraceUsed = false;
   int _watchdogOpenBusyRetries = 0;
   int _openStartPositionMs = 0;
   bool _firstFrameSeen = false;
@@ -1789,6 +1791,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final now = DateTime.now().millisecondsSinceEpoch;
     _watchdogStartedAtMs = now;
     _watchdogOpenBusyRetries = 0;
+    _watchdogDecoderGraceUsed = false;
     var delayMs = _firstFrameWatchdogMs;
     if (deadlineMs != null) {
       final remaining = deadlineMs - now;
@@ -2175,6 +2178,40 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       return;
     }
     final width = _player.videoPlayerController?.state.width ?? 0;
+    // 直通硬解首帧偶尔只是慢一点（6S 上 VideoToolbox 首次会话初始化可到 ~3s），
+    // 并不是解不出来。若按 2800ms 直接降级到 auto-copy（videotoolbox-copy，
+    // 逐帧 GPU↔CPU 拷贝），反而把本可零拷贝顺放的片源推进更慢的拷贝路径，
+    // 整条掉帧（见 diag 154221 的 tiktok 7707024794016926998：全硬解首帧 ~3.0s，
+    // 却 2.8s 被判 no-first-frame 降级 copy，+3s 掉 49 / +10s 掉 83）。所以只要
+    // 解码器已协商出视频尺寸（videoWidth>0）、不是在等缓存（paused-for-cache
+    // 非 yes、非 buffering）、且还停在全硬解上，就先多给一次解码预热宽限，
+    // 再决定是否降级；只给一次、有界（最多多 1500ms）。
+    final warmupWidth = _mpvVideoWidth() ?? 0;
+    final canDecoderWarmupGrace = _watchdogHwdec != _hwdecFallback &&
+        warmupWidth > 0 &&
+        !_player.isBuffering.value &&
+        _mpvProp('paused-for-cache') != 'yes' &&
+        !_watchdogDecoderGraceUsed;
+    if (canDecoderWarmupGrace) {
+      _watchdogDecoderGraceUsed = true;
+      DiagProbe.event('first-frame-decoder-grace', <String, Object?>{
+        'index': _watchdogIndex,
+        'source': _watchdogSource,
+        'sinceOpenMs': sinceOpenMs,
+        'videoWidth': warmupWidth,
+        'hwdec': _readHwdecCurrent(),
+        'hwdecRequested': _watchdogHwdec,
+        'pausedForCache': _mpvProp('paused-for-cache'),
+        'coreIdle': _mpvProp('core-idle'),
+        if (_watchdogIndex >= 0 && _watchdogIndex < _queue.length)
+          ..._videoIdentityFor(_queue[_watchdogIndex]),
+      });
+      _firstFrameWatchdog = Timer(
+        const Duration(milliseconds: 1500),
+        () => _onFirstFrameWatchdog(session),
+      );
+      return;
+    }
     // 直通硬解首帧超时：先回滚 auto-copy 重开同一条一次，仍不行才走原来
     // 的整实例自愈。回滚按条目 key 只做一次，不会在两种模式间循环。
     final canHwdecFallback =
@@ -2183,6 +2220,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       'index': _watchdogIndex,
       'source': _watchdogSource,
       'sinceOpenMs': sinceOpenMs,
+      if (_watchdogIndex >= 0 && _watchdogIndex < _queue.length)
+        ..._videoIdentityFor(_queue[_watchdogIndex]),
+      ..._videoFormatNow(),
       'positionMs': _player.positionInMilliseconds,
       'videoWidth': _mpvVideoWidth(),
       'textureWidth': width,
@@ -2282,6 +2322,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _autoPlaysSinceRebuild = 0;
     DiagProbe.event(eventName, <String, Object?>{
       ...extra,
+      ..._videoIdentityFor(_queue[index]),
+      ..._videoFormatNow(),
       'reason': reason,
       'from': from,
       'to': _hwdecFallback,
