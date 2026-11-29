@@ -4507,6 +4507,29 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     );
   }
 
+  /// UI 美化 A：内容限宽（15PM 大屏不再把标题/控件拉成一条长线，6S 等于原样）。
+  static const double _uiMaxContentWidth = 560;
+
+  /// UI 美化 A：半透明「玻璃」圆角条。纯装饰——不用 BackdropFilter（6S 每帧模糊
+  /// 太贵），只用半透明底 + 细描边 + 大圆角；内容限宽 560 居中。
+  Widget _glassBar(Widget child) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: _uiMaxContentWidth),
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            color: const Color(0x61000000),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0x1AFFFFFF)),
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+
   /// 顶栏只放返回、标题、播放模式和「更多」。
   ///
   /// 播放模式按宽度断点换位置：宽屏留在顶栏，窄屏（6S/375）移到
@@ -4517,8 +4540,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       MediaQuery.sizeOf(context).width,
     );
     return _controls(
-      Center(
-        child: PlayerBar(
+      _glassBar(
+        PlayerBar(
           left: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -4633,9 +4656,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
                         // 柔光半径等于手柄半径时不会绘制，颜色仅为满足
                         // 必填参数。
                         thumbGlowColor: Colors.transparent,
-                        barHeight: 4,
-                        thumbRadius: 6,
-                        thumbGlowRadius: 6,
+                        barHeight: 6,
+                        thumbRadius: 7,
+                        thumbGlowRadius: 7,
                         // RenderProgressBar 只有 onDragStart/onHover 非空时
                         // 才参与命中测试，否则整条进度条点不动。空回调只为
                         // 了可拖。
