@@ -320,6 +320,14 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       ValueNotifier<_PlaybackProgress>(const _PlaybackProgress());
   int _lastProgressPushMs = 0;
 
+  /// 每视频轻量健康采样：首帧后 +3s / +10s 各读一次关键属性。
+  ///
+  /// 抖音一条最长也就 30~40 秒，「整条都卡」说明该条整段没跟上（没吃到
+  /// 硬解 / 码率高 / 取流撑不住）。139 那次回归是每 5 秒全量同步读 mpv；
+  /// 这里一条视频只读两次、每次 6~8 个属性，足够分组又不会拖慢主线程。
+  Timer? _videoHealth3s;
+  Timer? _videoHealth10s;
+
   /// 首帧看门狗。每次 open 起播后挂一次，超时没有首帧就整实例重建。
   Timer? _firstFrameWatchdog;
   int _watchdogSession = -1;
@@ -1861,6 +1869,51 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _watchdogGraceUsed = false;
     _watchdogOpenBusyRetries = 0;
     _cancelHwdecProbe();
+    _cancelVideoHealthProbes();
+  }
+
+  void _cancelVideoHealthProbes() {
+    _videoHealth3s?.cancel();
+    _videoHealth3s = null;
+    _videoHealth10s?.cancel();
+    _videoHealth10s = null;
+  }
+
+  /// 首帧后挂两条轻量采样（+3s、+10s），用于给「整条都卡」的条目分组。
+  void _scheduleVideoHealthProbes(int session) {
+    _cancelVideoHealthProbes();
+    _videoHealth3s = Timer(const Duration(seconds: 3), () {
+      if (_disposed || _leaving || session != _openSession) return;
+      _emitVideoHealth('t+3s');
+    });
+    _videoHealth10s = Timer(const Duration(seconds: 10), () {
+      if (_disposed || _leaving || session != _openSession) return;
+      _emitVideoHealth('t+10s');
+    });
+  }
+
+  void _emitVideoHealth(String phase) {
+    try {
+      DiagProbe.event('video-health', <String, Object?>{
+        'phase': phase,
+        'index': _index,
+        'key': _current.key,
+        'isBili': _current.isBili,
+        'positionMs': _player.positionInMilliseconds,
+        'hwdec': _mpvProp('hwdec-current'),
+        'codec': _mpvProp('video-codec'),
+        'width': _mpvProp('video-params/w'),
+        'height': _mpvProp('video-params/h'),
+        'dropFrames': _mpvProp('frame-drop-count'),
+        'decoderDrop': _mpvProp('decoder-frame-drop-count'),
+        'cacheSpeed': _mpvProp('cache-speed'),
+        'demuxCacheTime': _mpvProp('demuxer-cache-time'),
+        'pausedForCache': _mpvProp('paused-for-cache'),
+        'coreIdle': _mpvProp('core-idle'),
+        'pipActive': IOSPipHelper.isActive,
+        'isBuffering': _player.isBuffering.value,
+      });
+    } catch (_) {}
   }
 
   void _onFirstFrameWatchdog(int session) {
@@ -1893,6 +1946,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'demuxCacheTime': _mpvProp('demuxer-cache-time'),
         'videoCodec': _mpvProp('video-codec'),
       });
+      // 首帧到了：挂两条轻量健康采样，给「整条都卡」的条目分组留证据。
+      _scheduleVideoHealthProbes(session);
       return;
     }
     final sinceOpenMs =
