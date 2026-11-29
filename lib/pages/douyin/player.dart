@@ -328,6 +328,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   Timer? _videoHealth3s;
   Timer? _videoHealth10s;
 
+  /// 156：解码就绪探测。起播后每 150ms 读一次 `video-params/w`（很轻），
+  /// 第一次拿到就记 decoder-ready —— 用来把「首帧慢」拆成
+  /// 「demux/解码初始化（open→decoder-ready）」与「解码+纹理上屏
+  /// （decoder-ready→首帧）」两段，只跑一次、最多 5 秒。
+  Timer? _decoderProbeTimer;
+  int _decoderProbeStartMs = 0;
+
   /// 首帧看门狗。每次 open 起播后挂一次，超时没有首帧就整实例重建。
   Timer? _firstFrameWatchdog;
   int _watchdogSession = -1;
@@ -1210,6 +1217,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       }
       // UI 的播放状态跟 mpv 实际状态对齐：还停着就如实显示暂停，别显示「在播」。
       _isPlaying.value = pausedProp != 'yes';
+      // 156：从这一刻起轮询解码就绪，配合原生 first-frame 把首帧耗时拆两段。
+      _startDecoderReadyProbe();
       playSw.stop();
       _diagUiBlock(
         'open',
@@ -1896,6 +1905,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _watchdogOpenBusyRetries = 0;
     _cancelHwdecProbe();
     _cancelVideoHealthProbes();
+    _cancelDecoderReadyProbe();
   }
 
   void _cancelVideoHealthProbes() {
@@ -1903,6 +1913,50 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _videoHealth3s = null;
     _videoHealth10s?.cancel();
     _videoHealth10s = null;
+  }
+
+  void _cancelDecoderReadyProbe() {
+    _decoderProbeTimer?.cancel();
+    _decoderProbeTimer = null;
+  }
+
+  /// 起播后轮询 mpv 的视频轨宽度，第一次拿到就记 decoder-ready（拿到时间点）。
+  void _startDecoderReadyProbe() {
+    _cancelDecoderReadyProbe();
+    _decoderProbeStartMs = DateTime.now().millisecondsSinceEpoch;
+    var ticks = 0;
+    _decoderProbeTimer = Timer.periodic(
+      const Duration(milliseconds: 150),
+      (timer) {
+        ticks++;
+        if (_disposed || _leaving) {
+          timer.cancel();
+          _decoderProbeTimer = null;
+          return;
+        }
+        final width = _mpvProp('video-params/w');
+        if (width != null) {
+          DiagProbe.event('decoder-ready', <String, Object?>{
+            'index': _index,
+            'msSincePlay':
+                DateTime.now().millisecondsSinceEpoch - _decoderProbeStartMs,
+            'width': width,
+            'height': _mpvProp('video-params/h'),
+            'hwdec': _mpvProp('hwdec-current'),
+          });
+          timer.cancel();
+          _decoderProbeTimer = null;
+          return;
+        }
+        if (ticks >= 34) {
+          DiagProbe.event('decoder-ready-timeout', <String, Object?>{
+            'index': _index,
+          });
+          timer.cancel();
+          _decoderProbeTimer = null;
+        }
+      },
+    );
   }
 
   /// 首帧后挂两条轻量采样（+3s、+10s），用于给「整条都卡」的条目分组。
