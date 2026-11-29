@@ -4632,7 +4632,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     return _controls(
       Align(
         alignment: Alignment.bottomCenter,
-        child: Column(
+        child: _glassBar(
+          Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             ValueListenableBuilder<_PlaybackProgress>(
@@ -4730,6 +4731,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
               ],
             ),
           ],
+        ),
         ),
       ),
       metrics,
