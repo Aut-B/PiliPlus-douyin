@@ -1710,7 +1710,9 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     """
     web.evaluateJavaScript(js) { [self] value, _ in
       guard !self.finished else { return }
-      guard let text = value as? String, text.count > 80 else { return }
+      // 165: 不用 text.count（对跨进程回来的整条 NSString 做 O(n) 逐字符计数会在主线程
+      // 扫一遍），改为 isEmpty 判断，避免主线程再补一次大串扫描。
+      guard let text = value as? String, !text.isEmpty else { return }
       self.consume(text)
     }
   }

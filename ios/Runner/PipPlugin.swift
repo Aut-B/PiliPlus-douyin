@@ -95,7 +95,10 @@ final class PipPlugin: NSObject, FlutterPlugin {
       return
     }
     let args = call.arguments as? [String: Any] ?? [:]
-    PipTrace.log("handle(\(call.method)) args=\(args.keys.sorted())")
+    // 165: 这是 FlutterMethodChannel 回调、跑在主线程。原来每来一次通道调用就
+    // args.keys.sorted() + 插值拼串再写日志，全是主线程 String 开销（通道调用很频繁，
+    // 含 PiP 状态/位置更新）。这里只记方法名，不再排序/遍历参数，削掉主线程排序+拼串。
+    PipTrace.log("handle(\(call.method))")
     switch call.method {
     case "isAvailable":
       result(AVPictureInPictureController.isPictureInPictureSupported())
