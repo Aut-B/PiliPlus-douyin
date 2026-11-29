@@ -1501,6 +1501,19 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     }
   }
 
+  /// 读一个 mpv 属性的字符串值；拿不到就 null（不抛）。
+  ///
+  /// 只在首帧/超时这种一次性节点调用，不放进逐帧回调，避免同步 FFI 抖。
+  String? _mpvProp(String name) {
+    try {
+      final raw = _player.videoPlayerController?.getProperty(name);
+      if (raw == null || raw.isEmpty) return null;
+      return raw;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 直接读 mpv 的视频轨宽度。
   ///
   /// 不能用 `state.width`：连播复用同一个 texture 时，它可能还是上一条的
@@ -1870,6 +1883,15 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'videoWidth': _mpvVideoWidth(),
         'textureWidth': _player.videoPlayerController?.state.width,
         'textureId': _player.videoController?.id.value,
+        // 153：开播首帧慢，要分清是「mpv 在等缓存（paused-for-cache）」
+        // 还是「缓存已够、卡在解码/首帧上屏」。这组值在首帧这一刻读一次。
+        'sinceOpenMs':
+            DateTime.now().millisecondsSinceEpoch - _watchdogStartedAtMs,
+        'pausedForCache': _mpvProp('paused-for-cache'),
+        'bufferingState': _mpvProp('cache-buffering-state'),
+        'coreIdle': _mpvProp('core-idle'),
+        'demuxCacheTime': _mpvProp('demuxer-cache-time'),
+        'videoCodec': _mpvProp('video-codec'),
       });
       return;
     }
@@ -1955,6 +1977,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       'isBuffering': _player.isBuffering.value,
       'dataStatus': _player.dataStatus.value.name,
       'textureId': _player.videoController?.id.value,
+      'pausedForCache': _mpvProp('paused-for-cache'),
+      'bufferingState': _mpvProp('cache-buffering-state'),
+      'coreIdle': _mpvProp('core-idle'),
+      'demuxCacheTime': _mpvProp('demuxer-cache-time'),
       'hwdec': _readHwdecCurrent(),
       'hwdecRequested': _watchdogHwdec,
       'hwdecFallback': canHwdecFallback,
