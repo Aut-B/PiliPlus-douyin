@@ -894,6 +894,14 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       // 切条探针：旧 textureId 必须在 setDataSource 前取，否则拿到的已经
       // 是新纹理，无法判断「换了纹理但没画面」。
       final oldTextureId = _player.videoController?.id.value;
+      // 「B 站→B 站」切条要照原生 B 站播放页复用同一实例：只有前后都是 B 站
+      // 条目、且确实是换条（fromIndex != target）时才走复用；跨平台切换、重开
+      // 同一条（hwdec 回滚 / 首帧重试）仍走下面的拆旧重建，行为不变。
+      final oldEntry =
+          (fromIndex >= 0 && fromIndex < _queue.length && fromIndex != target)
+          ? _queue[fromIndex]
+          : null;
+      final biliReuse = entry.isBili && (oldEntry?.isBili ?? false);
       // PiP 活跃时不再硬阻断切条：原生 PipSession 会把小窗 surface 留在旧
       // texture 的最后一帧上（surfaceHold），新实例注册 FlutterTexture 后
       // 自动 retarget，新首帧到达再解除 hold。唯一前提仍是独占本播放器
@@ -1009,11 +1017,30 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       // build67 诊断里，同一条 texture 连播 20+ 条后，下一次 open 的
       // video-params/w 要等 20s+ 才出现，hwdec-current 从 videotoolbox 掉到
       // no，position 冻在换源前。这是 mpv 在同一上下文反复换源、VideoToolbox
-      // 解码器重建失败且旧 FlutterTexture 不释放的典型表现。B 站页面每次进入
-      // 都是新单例，不存在长期复用同一条纹理，所以这里也要在换源前断开。
+      // 解码器重建失败且旧 FlutterTexture 不释放的典型表现。注意：这条只对
+      // 抖音/TikTok 的本地缓存单文件路径成立；B 站原生播放页其实是复用同一
+      // player 一直 setDataSource 的（见下），所以 B 站→B 站不再拆。
       //
       // 共享单例与 PiP 已在改 _index 前判过，这里只需执行拆旧纹理。
-      if (oldTextureId != null) {
+      //
+      // B 站→B 站切条：照原生 B 站播放页，不拆旧 Player/纹理、不重建实例，
+      // 复用同一 PlPlayerController 与同一 mpv Player，直接 setDataSource 换源。
+      // 原生 lib/pages/video/controller.dart 的 playerInit 就是在同一个
+      // plPlayerController 上直接 setDataSource，全程不 releaseTexture；下层
+      // _createVideoController 因 _videoPlayerController 非空，只做 player.open()
+      // 复用同一 mpv 上下文——这就是 B 站切条丝滑、我们却要 1.5~3 秒首帧的根因：
+      // releaseTexture 内部 Player.dispose() 把整个 mpv/VideoToolbox/纹理拆了重建。
+      // 抖音/TikTok 是本地缓存单文件、且历史 build67 有「同一上下文反复换源 20+ 条
+      // 后软解/纹理不释放」的证据，仍保留下面的拆旧重建。
+      if (biliReuse) {
+        DiagProbe.event('bili-reuse-switch', <String, Object?>{
+          'fromIndex': fromIndex,
+          'toIndex': target,
+          'textureId': oldTextureId,
+          'playerCount': PlPlayerController.playerCount,
+        });
+      }
+      if (oldTextureId != null && !biliReuse) {
         // resolve 是网络 await，期间别的页面仍可能 getInstance 把单例抬成
         // 共享。真正拆之前再确认一次独占：不等独占就中止，绝不拆别人的
         // 画面（C51D review 2 的硬约束）。
