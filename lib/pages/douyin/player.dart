@@ -1026,6 +1026,20 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
           _applyBackgroundKeepAlive();
           return;
         }
+        // 152 取证 + 尝试修复：慢切条全卡在这里（2.8~8s，快的只要几十毫秒），
+        // PiP 相关性已否掉。dispose 要等 VideoOutput 的渲染 worker 排空后
+        // 才真正终止 mpv，所以拆旧前先暂停解码，别把「最后几帧的排队」算进
+        // release；同时把旧实例状态记下来，下一份 diag 按慢/快分组对比。
+        _diagReleaseDetail(fromIndex);
+        final pauseSw = Stopwatch()..start();
+        try {
+          await _player.pause(notify: false);
+        } catch (_) {}
+        pauseSw.stop();
+        DiagProbe.event('release-pause', <String, Object?>{
+          'index': fromIndex,
+          'ms': pauseSw.elapsedMilliseconds,
+        });
         final releaseSw = Stopwatch()..start();
         DiagProbe.openPhase('release-texture');
         _detachPlayerListeners();
@@ -1283,6 +1297,27 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       'openingFlag': _opening,
       'isBuffering': _player.isBuffering.value,
     });
+  }
+
+  /// 拆旧前记录旧实例状态，用来分析 release-texture 为什么有的 8s、有的几十毫秒。
+  void _diagReleaseDetail(int fromIndex) {
+    try {
+      final pos = _player.positionInMilliseconds;
+      final dur = _player.durationInMilliseconds;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      DiagProbe.event('release-detail', <String, Object?>{
+        'index': fromIndex,
+        'positionMs': pos,
+        'durationMs': dur,
+        'nearEnd': dur > 0 && dur - pos < 1500,
+        'remainingMs': dur > 0 ? dur - pos : null,
+        'isBuffering': _player.isBuffering.value,
+        'playing': _player.playerStatus.isPlaying,
+        'pipActive': IOSPipHelper.isActive,
+        'pipAutoArmed': _pipAutoArmed,
+        'msSinceOpen': _openStartedAtMs == 0 ? null : now - _openStartedAtMs,
+      });
+    } catch (_) {}
   }
 
   /// 主 isolate 计时探针：一次同步工作超过 50ms 就写一条 `ui-block`，
