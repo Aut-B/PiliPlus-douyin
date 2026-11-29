@@ -4715,7 +4715,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
 
   /// 底栏常驻动作。其余动作只从「更多」进入。
   /// 画中画（pip）按用户要求放到播放页常驻，不再塞进右上角「更多」。
+  /// 播放列表（playlist）按用户 2026-11-29 要求也直接放到播放页常驻，
+  /// 不再藏在右上角三点菜单；加进这里后会被 _overflowActions 自动从「更多」移除，
+  /// 不会重复。
   static const List<_PlayerAction> _primaryActions = <_PlayerAction>[
+    _PlayerAction.playlist,
     _PlayerAction.comments,
     _PlayerAction.pip,
     _PlayerAction.quality,
