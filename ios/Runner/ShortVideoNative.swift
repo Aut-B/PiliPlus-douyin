@@ -2276,6 +2276,12 @@ final class ShortVideoCommentResolver: NSObject, WKScriptMessageHandler,
   private var probeStarted = false
   private var collected: [[String: Any]] = []
   private var seen: Set<String> = []
+  /// 评论脚本回传文本的解析队列（串行）：主线程只负责 append 与状态位，
+  /// 逐字符扫描整段文本（CFString）放到这里，避免 20 秒窗口内反复堵主线程。
+  private let parseQueue = DispatchQueue(
+    label: "pili.shortvideo.comments.parse",
+    qos: .userInitiated
+  )
 
   init(
     videoId: String,
@@ -2481,24 +2487,56 @@ final class ShortVideoCommentResolver: NSObject, WKScriptMessageHandler,
   }
 
   private func consume(_ text: String, trustedEmpty: Bool = false) {
+    if finished { return }
+    let limit = self.limit
+    // 071943 的 main-stall/main-stack 坐实：这里原来在**主线程**对脚本回传的
+    // 整段文本做 containsCommentList / parse（正则 + 逐字符扫描，CFString
+    // 打满主线程），一次评论抓取要跑 20~26 秒、每拍都扫一遍，累计堵了 29 秒。
+    // 解析挪到串行后台队列，主线程只做 append 与状态位回写。
+    parseQueue.async { [weak self] in
+      guard let self = self, !self.finished else { return }
+      let isDom = text.contains("\"dom\":true")
+      let hasCommentList = ShortVideoCommentResolver.containsCommentList(text)
+      let parsed = ShortVideoCommentResolver.parse(text: text, limit: limit)
+      let lower = text.lowercased()
+      let blocked = lower.contains("captcha")
+        || lower.contains("verify-center")
+        || lower.contains("verify_center")
+        || lower.contains("安全验证")
+        || lower.contains("访问过于频繁")
+        || lower.contains("访问频繁")
+      let login = lower.contains("passport") || lower.contains("login")
+        || lower.contains("登录")
+      DispatchQueue.main.async {
+        guard !self.finished else { return }
+        self.apply(
+          parsed,
+          isDom: isDom,
+          hasCommentList: hasCommentList,
+          trustedEmpty: trustedEmpty,
+          blocked: blocked,
+          login: login
+        )
+      }
+    }
+  }
+
+  /// 只在主线程调用：消费后台解析出来的这一拍结果。
+  private func apply(
+    _ parsed: [[String: Any]],
+    isDom: Bool,
+    hasCommentList: Bool,
+    trustedEmpty: Bool,
+    blocked: Bool,
+    login: Bool
+  ) {
     // pollScript 的 DOM 兜底结果带 `dom: true` 标记：只允许在接口一条都没
     // 收到时采用，且绝不因凑够 limit 提前结束（避免把 DOM 的兜底行混进
     // 接口结果、或提前关掉 20 秒窗口）。
-    let isDom = text.contains("\"dom\":true")
     if isDom, !collected.isEmpty { return }
-    let hasCommentList = ShortVideoCommentResolver.containsCommentList(text)
-    let parsed = ShortVideoCommentResolver.parse(text: text, limit: limit)
     if parsed.isEmpty {
-      let lower = text.lowercased()
-      if lower.contains("captcha") || lower.contains("verify-center")
-        || lower.contains("verify_center") || lower.contains("安全验证")
-        || lower.contains("访问过于频繁") || lower.contains("访问频繁") {
-        blockedDetected = true
-      }
-      if lower.contains("passport") || lower.contains("login")
-        || lower.contains("登录") {
-        loginDetected = true
-      }
+      if blocked { blockedDetected = true }
+      if login { loginDetected = true }
       // 只有主动探到的评论接口空数组才算「确认无评论」；页面详情 JSON 里
       // 也可能带空的 comments 字段，不能据此误报「暂无评论」。
       if hasCommentList, trustedEmpty { emptyConfirmed = true }
