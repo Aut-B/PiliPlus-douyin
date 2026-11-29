@@ -2047,6 +2047,8 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                                     _queueNext([video]);
                                   case 'playlist':
                                     _addToPlaylist([video]);
+                                  case 'unified':
+                                    _addToUnified([video]);
                                   case 'cache':
                                     _cacheOne(video);
                                   case 'delete':
@@ -2065,6 +2067,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                                 const PopupMenuItem(
                                   value: 'playlist',
                                   child: Text('加入播放列表'),
+                                ),
+                                const PopupMenuItem(
+                                  value: 'unified',
+                                  child: Text('加入统一收藏'),
                                 ),
                                 PopupMenuItem(
                                   value: 'cache',
