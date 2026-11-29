@@ -503,6 +503,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 接管画面」；否则控制中心一开就会把页内画面压成黑底。这里单独记。
   bool _appInBackground = false;
 
+  /// 进后台那一刻是否正在播放。回前台时据此自动恢复，避免「后台抖一下 /
+  /// PiP 启动失败(PGPegasus -1003) 回来就停住、要双击才动」。用户主动暂停时
+  /// 进后台这个值是 false，不会被自动恢复打扰。
+  bool _bgWasPlaying = false;
+
   /// PiP 活跃时是否已把页内视频层压到最小。
   ///
   /// 不能彻底摘掉 `Texture`：这个 media_kit fork 的 mpv 渲染回调依赖
@@ -3677,6 +3682,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _bgTextureId = textureId;
+      _bgWasPlaying = _player.playerStatus.isPlaying;
       _requestPipAutoEnterOnBackground('background-${state.name}');
       DiagProbe.event('bg-enter', <String, Object?>{
         'textureId': textureId,
@@ -3695,6 +3701,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       if (_player.playerStatus.isPlaying) {
         _armPipAutoEnter('resume');
       }
+      // 回前台自动恢复：进后台那刻在播、回来却停住（后台把 mpv 暂停 / PiP 启动
+      // 失败 -1003 很常见），不该再让用户双击。只在非 PiP 活跃时补一次 play，
+      // 并按 mpv 真实 pause 校验重试，避免又踩「画面停但按钮显示在播」。
+      if (_bgWasPlaying && !IOSPipHelper.isActive) {
+        unawaited(_resumeIfShouldBePlaying('foreground-resume'));
+      }
+      _bgWasPlaying = false;
       DiagProbe.event('bg-return', <String, Object?>{
         'textureId': textureId,
         'previousTextureId': _bgTextureId,
@@ -3719,6 +3732,39 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _bgTextureId = null;
     }
     _syncFrameConsumer('lifecycle-${state.name}');
+  }
+
+  /// 回前台后若「本该在播却停住」就补一次 play。
+  ///
+  /// 只在非 PiP 活跃（PiP 由原生保活）、非 open/recover 在途、当前 mpv 确实
+  /// 停住时执行；play() 后读 mpv 的 pause 属性校验，仍停再补一次，避免又出现
+  /// 「画面停住但按钮显示在播」的状态错位。用户主动暂停时不会走到这里
+  /// （[_bgWasPlaying] 只有在进后台那刻正在播时才为真）。
+  Future<void> _resumeIfShouldBePlaying(String reason) async {
+    if (_disposed || _leaving || !mounted) return;
+    if (IOSPipHelper.isActive || _opening || _recovering) return;
+    if (_player.playerStatus.isPlaying) return;
+    DiagProbe.event('auto-resume', <String, Object?>{
+      'reason': reason,
+      'index': _index,
+      'key': _current.key,
+      'positionMs': _player.positionInMilliseconds,
+      'mpvPause': _mpvProp('pause'),
+    });
+    try {
+      await _player.play();
+    } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    if (!mounted || _disposed || _leaving || IOSPipHelper.isActive) return;
+    if (_mpvProp('pause') == 'yes') {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      try {
+        await _player.play();
+      } catch (_) {}
+    }
+    if (mounted && !_disposed) {
+      _isPlaying.value = _mpvProp('pause') != 'yes';
+    }
   }
 
   /// 打开播放模式选择面板。六种模式一次列全，点哪项切哪项；
