@@ -781,7 +781,14 @@ abstract final class DiagProbe {
   }
 
   /// 一条视频真正起播时写一行，标出它是否已经出现过首帧缺失。
-  static void playItem({required String key, String? source}) {
+  ///
+  /// [extra] 由调用方补每条视频的可定位身份（标题/平台/视频 id/无签名链接），
+  /// 作为「每视频明细」长期标准的一部分，方便直接回答「卡的那条是什么视频」。
+  static void playItem({
+    required String key,
+    String? source,
+    Map<String, Object?>? extra,
+  }) {
     if (!kDiagEnabled) return;
     final tracker = _tracker;
     _append('play-item', <String, Object?>{
@@ -789,6 +796,7 @@ abstract final class DiagProbe {
       'source': source ?? tracker?.source ?? 'auto',
       'key': key,
       'blackSuspect': tracker?.firstFrameMissLogged ?? false,
+      ...?extra,
     });
   }
 

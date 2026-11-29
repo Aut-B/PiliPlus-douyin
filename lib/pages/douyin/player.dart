@@ -1286,7 +1286,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       if (source == 'bili-retry') _biliRetryOpenSucceeded = true;
       _pushProgress(force: true);
       DiagProbe.openPhase('played');
-      DiagProbe.playItem(key: entry.key);
+      DiagProbe.playItem(
+        key: entry.key,
+        source: source,
+        extra: _videoIdentityFor(entry),
+      );
       _isPlaying.value = _player.playerStatus.isPlaying;
       _notePlayed(entry.key);
       // 只统计自动连播（复用同一 texture）的条数；手动切播/自愈重建不计数。
@@ -1582,6 +1586,49 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     } catch (_) {
       return null;
     }
+  }
+
+  /// 每条视频的可定位身份：标题、平台、视频 id、可定位链接。
+  ///
+  /// 「每视频明细」是诊断包的长期标准：卡不卡要能按条回到原视频、按格式分组。
+  /// 链接只保留能定位原视频的 id / 页面地址，签名与凭据一律不写进日志
+  /// （B 站用 bvid 拼官方页；抖音/TikTok 用 shareUrl，均不含 CDN 签名）。
+  Map<String, Object?> _videoIdentityFor(QueueEntry entry) {
+    if (entry.isBili) {
+      final bvid = entry.bvid ?? '';
+      return <String, Object?>{
+        'title': entry.title,
+        'platform': 'bili',
+        'videoId': bvid,
+        'link': bvid.isEmpty ? '' : 'https://www.bilibili.com/video/$bvid',
+      };
+    }
+    final short = entry.short;
+    final platform =
+        ShortVideoPlatform.fromId(short?.platform) ?? ShortVideoPlatform.douyin;
+    final vid = short?.videoId ?? '';
+    return <String, Object?>{
+      'title': entry.title,
+      'platform': platform.id,
+      'videoId': vid,
+      'link': vid.isEmpty ? '' : platform.shareUrl(vid),
+    };
+  }
+
+  /// 视频格式快照（取自 mpv 当前值）：codec / 像素格式 / 分辨率 / 帧率 /
+  /// 码率 / 容器。用于把「卡的那几条」按格式归类，长期随每条明细记录。
+  Map<String, Object?> _videoFormatNow() {
+    return <String, Object?>{
+      'codec': _mpvProp('video-codec'),
+      'pixfmt': _mpvProp('video-params/pixelformat'),
+      'width': _mpvProp('video-params/w'),
+      'height': _mpvProp('video-params/h'),
+      'container': _mpvProp('file-format'),
+      'containerFps': _mpvProp('container-fps'),
+      'estimatedFps': _mpvProp('estimated-vf-fps'),
+      'bitrate': _mpvProp('video-bitrate'),
+      'hwdec': _mpvProp('hwdec-current'),
+    };
   }
 
   /// 直接读 mpv 的视频轨宽度。
@@ -2006,11 +2053,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'index': _index,
         'key': _current.key,
         'isBili': _current.isBili,
+        // 「每视频明细」长期标准：身份（标题/平台/id/无签名链接）+ 格式快照，
+        // 让每份诊断都能直接按「哪条卡、什么格式」分组。
+        ..._videoIdentityFor(_current),
+        ..._videoFormatNow(),
         'positionMs': _player.positionInMilliseconds,
-        'hwdec': _mpvProp('hwdec-current'),
-        'codec': _mpvProp('video-codec'),
-        'width': _mpvProp('video-params/w'),
-        'height': _mpvProp('video-params/h'),
         'dropFrames': _mpvProp('frame-drop-count'),
         'decoderDrop': _mpvProp('decoder-frame-drop-count'),
         'cacheSpeed': _mpvProp('cache-speed'),
@@ -2039,6 +2086,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'index': _watchdogIndex,
         'source': _watchdogSource,
         'via': 'watchdog',
+        // 每视频明细：把这条的身份挂到首帧事件上，sinceOpenMs 就是本条
+        // 的「open→首帧」耗时，配合格式快照可判断卡的那条是什么格式。
+        ..._videoIdentityFor(_current),
+        ..._videoFormatNow(),
         'positionMs': _player.positionInMilliseconds,
         'videoWidth': _mpvVideoWidth(),
         'textureWidth': _player.videoPlayerController?.state.width,
