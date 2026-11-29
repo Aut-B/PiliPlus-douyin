@@ -345,6 +345,12 @@ class _FavDetailPageState extends State<FavDetailPage>
         icon: const Icon(Icons.playlist_add, size: 18),
         label: const Text('加入播放列表'),
       ),
+      TextButton.icon(
+        style: btnStyle,
+        onPressed: controller.addCheckedToUnified,
+        icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+        label: const Text('加入统一收藏'),
+      ),
       if (controller.isOwner) ...[
         TextButton(
           style: btnStyle,

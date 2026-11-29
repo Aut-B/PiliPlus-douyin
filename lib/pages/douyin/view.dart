@@ -11,6 +11,7 @@ import 'package:PiliPlus/pages/douyin/playlist.dart';
 import 'package:PiliPlus/pages/douyin/queue.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/pages/douyin/rootscan_view.dart';
+import 'package:PiliPlus/pages/douyin/unified_favorites.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
 import 'package:PiliPlus/pages/main/controller.dart';
 import 'package:flutter/foundation.dart' show clampDouble;
@@ -1239,6 +1240,32 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     _addToPlaylist(selected);
   }
 
+  /// 加进「统一收藏」——抖音/TikTok/B站长期混存的一份收藏夹（与播放列表分开）。
+  void _addToUnified(Iterable<ShortVideo> videos) {
+    final list = videos.toList(growable: false);
+    if (list.isEmpty) return;
+    final added = UnifiedFavRepo.add(list.map(PlaylistItem.fromShortVideo));
+    if (added == 0) {
+      SmartDialog.showToast('这些已经在统一收藏里了');
+      return;
+    }
+    final skipped = list.length - added;
+    SmartDialog.showToast(
+      skipped > 0
+          ? '已加入统一收藏 $added 条，$skipped 条重复已跳过'
+          : '已加入统一收藏 $added 条',
+    );
+  }
+
+  void _addSelectedToUnified() {
+    final selected = _selectedVideos.toList(growable: false);
+    if (selected.isEmpty) {
+      SmartDialog.showToast('先选几条');
+      return;
+    }
+    _addToUnified(selected);
+  }
+
   void _queueSelectedNext() {
     final selected = _selectedVideos.toList(growable: false);
     if (selected.isEmpty) {
@@ -1280,6 +1307,11 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
             tooltip: '播放列表',
             icon: const Icon(Icons.queue_music, size: 20),
             onTap: () => Get.to(() => const ShortVideoPlaylistPage()),
+          ),
+          _headIcon(
+            tooltip: '统一收藏',
+            icon: const Icon(Icons.collections_bookmark_outlined, size: 20),
+            onTap: () => Get.to(() => const UnifiedFavoritesPage()),
           ),
           _headIcon(
             tooltip: _syncing ? '同步中' : '同步',
@@ -2313,6 +2345,13 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                         : _addSelectedToPlaylist,
                     icon: const Icon(Icons.playlist_add),
                     label: Text('加入列表 $_selectedCount 条'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _selectedCount == 0
+                        ? null
+                        : _addSelectedToUnified,
+                    icon: const Icon(Icons.bookmark_add_outlined),
+                    label: Text('加入统一收藏 $_selectedCount 条'),
                   ),
                 ],
               )

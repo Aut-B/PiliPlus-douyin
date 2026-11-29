@@ -13,6 +13,7 @@ import 'package:PiliPlus/pages/common/multi_select/base.dart';
 import 'package:PiliPlus/pages/common/multi_select/multi_select_controller.dart';
 import 'package:PiliPlus/pages/common/page_order/page_order_mixin.dart';
 import 'package:PiliPlus/pages/douyin/playlist.dart';
+import 'package:PiliPlus/pages/douyin/unified_favorites.dart';
 import 'package:PiliPlus/pages/fav_sort/view.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/extension/scroll_controller_ext.dart';
@@ -96,6 +97,37 @@ mixin BaseFavController
       return;
     }
     addToPlaylist(checked);
+  }
+
+  /// B 站视频加进「统一收藏」（抖音/TikTok/B站长期混存的一份收藏夹）。
+  void addToUnified(Iterable<FavDetailItemModel> items) {
+    final list = playlistItemsOf(items);
+    if (list.isEmpty) {
+      SmartDialog.showToast('没有可加入统一收藏的视频');
+      return;
+    }
+    final added = UnifiedFavRepo.add(list);
+    if (added == 0) {
+      SmartDialog.showToast('这些已经在统一收藏里了');
+      return;
+    }
+    final skipped = list.length - added;
+    SmartDialog.showToast(
+      skipped > 0 ? '已加入统一收藏 $added 条，$skipped 条重复已跳过' : '已加入统一收藏 $added 条',
+    );
+  }
+
+  void addCheckedToUnified() {
+    final checked =
+        loadingState.value.dataOrNull
+            ?.where((item) => item.checked)
+            .toList(growable: false) ??
+        const <FavDetailItemModel>[];
+    if (checked.isEmpty) {
+      SmartDialog.showToast('先选几条');
+      return;
+    }
+    addToUnified(checked);
   }
 
   Future<void> onCancelFav(int index, int id, int type) async {
