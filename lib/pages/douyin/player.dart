@@ -958,10 +958,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         _error = null;
         _resetComments();
       });
-      // 视频一打开就在后台抓评论第一页，和媒体解析并行；不管评论面板
-      // 有没有打开都发起，用户点开时才能直接命中或只等这个在途请求。
-      _prefetchComments(source: source);
-      // 评论面板开着时切条，旧结果已经作废，需要按新视频重新抓一次。
+      // 不再在开播时后台预取评论：resolveComments 走原生 WKWebView，会在主线程
+      // 上做大量字符串扫描（diag 210237 实测开播即预取跑 21s 且失败，期间主线程被
+      // _CFStringCheckAndGetCharacterAtIndex 卡 93 次×约 0.4s，直接拖垮播放/UI）。
+      // 改为只在用户点开评论区时才拉（_ensureComments），不再与开流/首帧抢主线程。
+      // 评论面板开着时切条，旧结果已作废，仍按新视频重抓一次。
       if (_panel == _PlayerPanel.comments) {
         unawaited(_ensureComments());
       }
