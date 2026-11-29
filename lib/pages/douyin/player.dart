@@ -4720,7 +4720,6 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 不会重复。
   static const List<_PlayerAction> _primaryActions = <_PlayerAction>[
     _PlayerAction.playlist,
-    _PlayerAction.comments,
     _PlayerAction.pip,
     _PlayerAction.quality,
     _PlayerAction.rotate,
@@ -4735,6 +4734,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final visible = <_PlayerAction>{
       ..._primaryActions,
       _PlayerAction.playMode,
+      // 用户 2026-11-29 明确要求彻底移除评论功能：不常驻、也不进「更多」，
+      // 播放页不再有任何评论入口（面板代码保留但不暴露）。
+      _PlayerAction.comments,
     };
     return _PlayerAction.values
         .where((action) => !visible.contains(action))
