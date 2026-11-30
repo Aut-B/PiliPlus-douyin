@@ -135,6 +135,9 @@ abstract final class DiagProbe {
     'piliplus/diag_export',
   );
 
+  /// 安卓：把诊断 zip 复制到公共目录 Download/PiliPlus/ 的原生通道。
+  static const MethodChannel _diagChannel = MethodChannel('pili/diag');
+
   static Timer? _openTimer;
   static Timer? _writeFlushTimer;
   static bool _openSlowPoll = false;
@@ -970,12 +973,26 @@ abstract final class DiagProbe {
       // 新包写成之后再清旧包：压缩失败时至少还留着上一份可用的诊断包。
       // 诊断包只需要最新一份，避免 Documents 里越攒越多。
       await _deleteOldExports(dir, keep: zipPath);
-      try {
-        await _channel.invokeMethod<bool>('shareFile', <String, Object?>{
-          'path': zipFile.path,
-        });
-      } catch (_) {}
-      return zipFile.path;
+      // 安卓：复制到公共目录 Download/PiliPlus/，用户能在「文件管理 → Download/PiliPlus」
+      // 直接找到并发出来（原来只写 App 私有目录、普通文件管理器打不开）。
+      // iOS：走系统分享面板（存储到文件 / LocalSend 等）。
+      String exportPath = zipFile.path;
+      if (Platform.isAndroid) {
+        try {
+          final saved = await _diagChannel.invokeMethod<String>(
+            'saveToDownloads',
+            <String, Object?>{'path': zipFile.path},
+          );
+          if (saved != null && saved.isNotEmpty) exportPath = saved;
+        } catch (_) {}
+      } else {
+        try {
+          await _channel.invokeMethod<bool>('shareFile', <String, Object?>{
+            'path': zipFile.path,
+          });
+        } catch (_) {}
+      }
+      return exportPath;
     } catch (_) {
       if (zipFile != null) {
         try {

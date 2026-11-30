@@ -1280,7 +1280,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     final path = await DiagProbe.exportAndShare();
     if (!mounted) return;
     SmartDialog.showToast(
-      path == null ? '没有可导出的诊断文件' : '诊断包已生成：${path.split('/').last}',
+      path == null ? '没有可导出的诊断文件' : '诊断包已生成：$path',
     );
   }
 

@@ -4021,12 +4021,23 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     if (_brightnessPrimed) return;
     try {
       double value;
-      try {
-        value = await ScreenBrightnessPlatform.instance.system;
-        _brightnessIsApplication = false;
-      } catch (_) {
-        value = await ScreenBrightnessPlatform.instance.application;
+      if (Platform.isAndroid) {
+        // 安卓统一用应用窗口亮度，初始 -1 表示跟随系统，按 1.0 起。
+        try {
+          value = await ScreenBrightnessPlatform.instance.application;
+          if (value < 0) value = 1.0;
+        } catch (_) {
+          value = 1.0;
+        }
         _brightnessIsApplication = true;
+      } else {
+        try {
+          value = await ScreenBrightnessPlatform.instance.system;
+          _brightnessIsApplication = false;
+        } catch (_) {
+          value = await ScreenBrightnessPlatform.instance.application;
+          _brightnessIsApplication = true;
+        }
       }
       if (!mounted) return;
       _brightnessPrimed = true;
@@ -4046,11 +4057,22 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     } catch (_) {}
   }
 
-  /// 亮度统一走 ScreenBrightnessPlatform：iOS 直接改系统亮度，
-  /// 系统亮度不可写（例如安卓没给 WRITE_SETTINGS）时退回应用内亮度。
+  /// 亮度：安卓统一走「应用窗口亮度」（WindowManager.LayoutParams.screenBrightness），
+  /// 它真实改变屏幕亮度、不依赖 WRITE_SETTINGS、也不会被系统自动亮度盖掉（之前走
+  /// setSystemScreenBrightness 写系统设置，开了自动亮度就只变数值不变亮度）；iOS 仍
+  /// 优先系统亮度、不可写再退应用亮度。
   Future<void> _applyBrightness(double value) async {
     _brightness = value;
     _player.brightness.value = value;
+    if (Platform.isAndroid) {
+      try {
+        await ScreenBrightnessPlatform.instance.setApplicationScreenBrightness(
+          value,
+        );
+        _brightnessIsApplication = true;
+        return;
+      } catch (_) {}
+    }
     try {
       await ScreenBrightnessPlatform.instance.setSystemScreenBrightness(value);
       _brightnessIsApplication = false;
