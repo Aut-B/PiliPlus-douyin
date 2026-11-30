@@ -1724,6 +1724,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     let platform = self.platform
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self else { return }
+      PipTrace.setPhase("play-parse")
       let parsedMeta = ShortVideoPlayResolver.parseMeta(text, platform: platform)
       let pickedURL = ShortVideoPlayResolver.pick(text)
       let pickedURI = ShortVideoPlayResolver.pickPlayURI(text)
@@ -1742,6 +1743,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
         || lower.contains("访问过于频繁")
         || lower.contains("登录后查看")
         || lower.contains("登录后才能")
+      PipTrace.setPhase("idle")
       DispatchQueue.main.async {
         guard !self.finished else { return }
         self.meta.merge(parsedMeta)
@@ -2504,6 +2506,7 @@ final class ShortVideoCommentResolver: NSObject, WKScriptMessageHandler,
     // 解析挪到串行后台队列，主线程只做 append 与状态位回写。
     parseQueue.async { [weak self] in
       guard let self = self, !self.finished else { return }
+      PipTrace.setPhase("comment-parse")
       let isDom = text.contains("\"dom\":true")
       let hasCommentList = ShortVideoCommentResolver.containsCommentList(text)
       let parsed = ShortVideoCommentResolver.parse(text: text, limit: limit)
@@ -2516,6 +2519,7 @@ final class ShortVideoCommentResolver: NSObject, WKScriptMessageHandler,
         || lower.contains("访问频繁")
       let login = lower.contains("passport") || lower.contains("login")
         || lower.contains("登录")
+      PipTrace.setPhase("idle")
       DispatchQueue.main.async {
         guard !self.finished else { return }
         self.apply(

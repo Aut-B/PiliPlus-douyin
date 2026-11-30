@@ -214,6 +214,18 @@ enum PipTrace {
   private static let sampleLock = NSLock()
   private static var frameCount = 0
 
+  /// 170: 当前「重活阶段」标记（线程安全）。主线程堵（main-stall）时把这个阶段一起
+  /// 记下来，就能看出堵的那一刻别的线程在做什么（播放解析/评论解析/PiP拷帧…），
+  /// 从而点出是谁持锁让主线程在 __psynch_cvwait 上等。
+  private static let phaseLock = NSLock()
+  private static var _phase = "idle"
+  static func setPhase(_ p: String) {
+    phaseLock.lock(); _phase = p; phaseLock.unlock()
+  }
+  static func phase() -> String {
+    phaseLock.lock(); defer { phaseLock.unlock() }; return _phase
+  }
+
   /// 每帧调用一次，决定这一帧是否写逐帧日志（首帧与每 60 帧一次）。
   static func shouldLogFrame() -> Bool {
     sampleLock.lock()
@@ -1212,6 +1224,8 @@ private final class PipSession: NSObject {
 
   /// Runs one frame on `frameQueue`. Must be called on the main thread.
   private func process(_ source: CVPixelBuffer) {
+    PipTrace.setPhase("pip-copy")
+    defer { PipTrace.setPhase("idle") }
     frameInFlight = true
     frameInFlightSince = CACurrentMediaTime()
     frameGeneration &+= 1
@@ -2411,7 +2425,7 @@ final class MainThreadStallProbe {
     if !dup { reportedUntilBeat = now }
     lock.unlock()
     if dup { return }
-    PipTrace.log("main-stall: delayMs=\(stalledMs)")
+    PipTrace.log("main-stall: delayMs=\(stalledMs) phase=\(PipTrace.phase())")
     var samples: [String] = []
     for _ in 0..<6 {
       let s = sampleOnce()
