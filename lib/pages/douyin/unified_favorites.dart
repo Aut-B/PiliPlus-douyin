@@ -634,3 +634,73 @@ class _UnifiedFolderPageState extends State<UnifiedFolderPage> {
     );
   }
 }
+
+/// 弹出「加入哪个收藏夹」选择（列出已有夹 + 新建入口），返回选中的 folderId；
+/// 取消返回 null。加入统一收藏的所有入口都走这个，保证能加进指定夹、不再只进默认夹。
+Future<String?> pickUnifiedFolder(BuildContext context) async {
+  final folders = UnifiedFavRepo.listFolders();
+  final picked = await showModalBottomSheet<String>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 12),
+            child: Text('加入哪个收藏夹？',
+                style: TextStyle(fontWeight: FontWeight.w600)),
+          ),
+          Flexible(
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                for (final f in folders)
+                  ListTile(
+                    leading: const Icon(Icons.folder_outlined),
+                    title: Text(f.name,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text('${f.items.length} 个视频'),
+                    onTap: () => Navigator.of(ctx).pop(f.id),
+                  ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.create_new_folder_outlined),
+            title: const Text('新建收藏夹…'),
+            onTap: () => Navigator.of(ctx).pop('__new__'),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (picked == null) return null;
+  if (picked == '__new__') {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('新建收藏夹'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '收藏夹名称'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(c).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(c).pop(ctrl.text),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    if (name == null) return null;
+    return UnifiedFavRepo.createFolder(name);
+  }
+  return picked;
+}

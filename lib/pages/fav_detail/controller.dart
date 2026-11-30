@@ -100,13 +100,13 @@ mixin BaseFavController
   }
 
   /// B 站视频加进「统一收藏」（抖音/TikTok/B站长期混存的一份收藏夹）。
-  void addToUnified(Iterable<FavDetailItemModel> items) {
+  void addToUnifiedTo(Iterable<FavDetailItemModel> items, String folderId) {
     final list = playlistItemsOf(items);
     if (list.isEmpty) {
       SmartDialog.showToast('没有可加入统一收藏的视频');
       return;
     }
-    final added = UnifiedFavRepo.addToDefault(list);
+    final added = UnifiedFavRepo.addItems(folderId, list);
     if (added == 0) {
       SmartDialog.showToast('这些已经在统一收藏里了');
       return;
@@ -117,7 +117,7 @@ mixin BaseFavController
     );
   }
 
-  void addCheckedToUnified() {
+  void addCheckedToUnifiedTo(String folderId) {
     final checked =
         loadingState.value.dataOrNull
             ?.where((item) => item.checked)
@@ -127,7 +127,7 @@ mixin BaseFavController
       SmartDialog.showToast('先选几条');
       return;
     }
-    addToUnified(checked);
+    addToUnifiedTo(checked, folderId);
   }
 
   Future<void> onCancelFav(int index, int id, int type) async {

@@ -14,6 +14,7 @@ import 'package:PiliPlus/models_new/fav/fav_folder/list.dart';
 import 'package:PiliPlus/pages/common/page_order/page_order_btn_mixin.dart';
 import 'package:PiliPlus/pages/dynamics_repost/view.dart';
 import 'package:PiliPlus/pages/fav_detail/controller.dart';
+import 'package:PiliPlus/pages/douyin/unified_favorites.dart';
 import 'package:PiliPlus/pages/fav_detail/widget/fav_video_card.dart';
 import 'package:PiliPlus/utils/bili_utils.dart';
 import 'package:PiliPlus/utils/grid.dart';
@@ -347,7 +348,10 @@ class _FavDetailPageState extends State<FavDetailPage>
       ),
       TextButton.icon(
         style: btnStyle,
-        onPressed: controller.addCheckedToUnified,
+        onPressed: () async {
+          final folderId = await pickUnifiedFolder(context);
+          if (folderId != null) controller.addCheckedToUnifiedTo(folderId);
+        },
         icon: const Icon(Icons.bookmark_add_outlined, size: 18),
         label: const Text('加入统一收藏'),
       ),

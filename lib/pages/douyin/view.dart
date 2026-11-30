@@ -1241,10 +1241,13 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   }
 
   /// 加进「统一收藏」——抖音/TikTok/B站长期混存的一份收藏夹（与播放列表分开）。
-  void _addToUnified(Iterable<ShortVideo> videos) {
+  Future<void> _addToUnified(Iterable<ShortVideo> videos) async {
     final list = videos.toList(growable: false);
     if (list.isEmpty) return;
-    final added = UnifiedFavRepo.addToDefault(
+    final folderId = await pickUnifiedFolder(context);
+    if (folderId == null) return;
+    final added = UnifiedFavRepo.addItems(
+      folderId,
       list.map(PlaylistItem.fromShortVideo),
     );
     if (added == 0) {
