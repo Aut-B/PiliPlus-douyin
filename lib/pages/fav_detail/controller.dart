@@ -106,7 +106,7 @@ mixin BaseFavController
       SmartDialog.showToast('没有可加入统一收藏的视频');
       return;
     }
-    final added = UnifiedFavRepo.add(list);
+    final added = UnifiedFavRepo.addToDefault(list);
     if (added == 0) {
       SmartDialog.showToast('这些已经在统一收藏里了');
       return;

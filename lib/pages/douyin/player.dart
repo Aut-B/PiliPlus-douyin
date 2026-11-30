@@ -526,6 +526,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   int _pipStallTicks = 0;
   int _pipStallRecoveries = 0;
 
+  /// 173: 前台「UI 播放态 vs mpv 真实 pause」一致性看门狗。UI 显示在播但 mpv
+  /// 实际 paused（无故暂停）时自动 play() 恢复、免双击；UI 落后真实态也纠正。
+  Timer? _consistencyWatch;
+  int _consistencyPauseTicks = 0;
+
   /// `ui-block` 事件按 stage/step 限流，避免持续卡顿把日志刷爆。
   final Map<String, int> _uiBlockLoggedAt = <String, int>{};
 
@@ -586,6 +591,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _restoreVideoFit();
     _attachPlayerListeners();
     _startPlaybackHealthSampler();
+    _startPlaybackConsistencyWatch();
     _pushProgress(force: true);
     // 诊断包常开：会话摘要仍写进 Documents/diag_playback.log，但正常
     // 播放不再常驻采样，只在开流/首帧/异常/导出时各采一次。
@@ -658,6 +664,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _pipFrameWatch = null;
     _pipStallWatch?.cancel();
     _pipStallWatch = null;
+    _consistencyWatch?.cancel();
+    _consistencyWatch = null;
     _chromeTimer?.cancel();
     _commentsSession++;
     _firstFrameWatchdog?.cancel();
@@ -3471,6 +3479,50 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 174: PiP 活跃时盯播放位置。PiP surface 卡死（画面冻住但状态仍「在播」）时
   /// 位置会停止推进；连续 4 拍不前进就自动重建播放器/纹理（surface）恢复，免去
   /// 「卡一次必须重启 App」。只重建、不改播放逻辑，最多尝试 2 次防抖。
+  /// 173: 前台「UI 播放态 vs mpv 真实 pause」一致性看门狗。
+  void _startPlaybackConsistencyWatch() {
+    _consistencyWatch?.cancel();
+    _consistencyWatch = Timer.periodic(
+      const Duration(milliseconds: 1500),
+      (_) => _onPlaybackConsistencyTick(),
+    );
+  }
+
+  /// 前台播放时校验 UI 播放状态与 mpv 真实 pause 是否一致：
+  /// · UI 显示在播、mpv 实际 paused（用户没主动暂停）→ 无故暂停，自动 play() 恢复、免双击；
+  /// · UI 显示暂停、mpv 实际在播 → UI 落后，纠正为在播。
+  /// 连续 2 拍（约 3s）确认才动手，避开 seek/起播瞬间误触；缓冲/后台/PiP 时不动。
+  void _onPlaybackConsistencyTick() {
+    if (_disposed || _leaving || _opening || _recovering || !mounted) return;
+    if (_appPaused || IOSPipHelper.isActive) return;
+    if (_player.isBuffering.value) {
+      _consistencyPauseTicks = 0;
+      return;
+    }
+    final mpvPause = _mpvProp('pause');
+    if (mpvPause == null) return;
+    final realPlaying = mpvPause != 'yes';
+    final uiPlaying = _isPlaying.value;
+    if (uiPlaying && !realPlaying) {
+      _consistencyPauseTicks += 1;
+      if (_consistencyPauseTicks < 2) return;
+      _consistencyPauseTicks = 0;
+      DiagProbe.event('consistency-resume', <String, Object?>{
+        'index': _index,
+        'posMs': _player.positionInMilliseconds,
+      });
+      unawaited(_player.play().catchError((_) {}));
+      Future<void>.delayed(const Duration(milliseconds: 220), () {
+        if (mounted && !_disposed) {
+          _isPlaying.value = _mpvProp('pause') != 'yes';
+        }
+      });
+    } else {
+      _consistencyPauseTicks = 0;
+      if (!uiPlaying && realPlaying) _isPlaying.value = true;
+    }
+  }
+
   void _syncPipStallWatch() {
     if (_disposed || !IOSPipHelper.isActive) {
       _pipStallWatch?.cancel();

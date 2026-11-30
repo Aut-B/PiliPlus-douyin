@@ -1244,7 +1244,9 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   void _addToUnified(Iterable<ShortVideo> videos) {
     final list = videos.toList(growable: false);
     if (list.isEmpty) return;
-    final added = UnifiedFavRepo.add(list.map(PlaylistItem.fromShortVideo));
+    final added = UnifiedFavRepo.addToDefault(
+      list.map(PlaylistItem.fromShortVideo),
+    );
     if (added == 0) {
       SmartDialog.showToast('这些已经在统一收藏里了');
       return;

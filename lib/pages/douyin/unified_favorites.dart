@@ -5,117 +5,535 @@ import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/player_bridge.dart';
 import 'package:PiliPlus/pages/douyin/playlist.dart';
 import 'package:PiliPlus/pages/douyin/queue.dart';
+import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// 统一收藏夹的本地存储：把抖音 / TikTok / B 站三个平台选中的视频长期混存
-/// 在同一个收藏文件夹里（与「播放列表」分开，是长期收藏，不是临时播放队列）。
-/// 直接复用 [PlaylistItem]（已含三平台、toJson/fromJson/toEntry），只换一个
-/// 独立的 GStorage key，互不覆盖。
+/// 一个「统一收藏夹」文件夹：三平台视频长期混存，各自命名。
+class UnifiedFolder {
+  UnifiedFolder({
+    required this.id,
+    required this.name,
+    required this.createdAt,
+    required this.updatedAt,
+    List<PlaylistItem>? items,
+  }) : items = items ?? <PlaylistItem>[];
+
+  final String id;
+  String name;
+  int createdAt;
+  int updatedAt;
+  final List<PlaylistItem> items;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'name': name,
+    'createdAt': createdAt,
+    'updatedAt': updatedAt,
+    'items': items.map((e) => e.toJson()).toList(),
+  };
+
+  static UnifiedFolder? fromJson(Map<String, dynamic> json) {
+    final id = '${json['id'] ?? ''}';
+    if (id.isEmpty) return null;
+    final items = <PlaylistItem>[];
+    final raw = json['items'];
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is Map) {
+          final it = PlaylistItem.fromJson(e.cast<String, dynamic>());
+          if (it != null) items.add(it);
+        }
+      }
+    }
+    return UnifiedFolder(
+      id: id,
+      name: '${json['name'] ?? '收藏夹'}',
+      createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+      items: items,
+    );
+  }
+}
+
+class _UnifiedState {
+  _UnifiedState(this.folders, this.delFolders, this.delItems);
+  final List<UnifiedFolder> folders;
+  final Set<String> delFolders;
+  final Set<String> delItems; // 形如 "folderId|itemKey"
+}
+
+/// 统一收藏夹本地存储 + WebDAV 同步。多收藏夹，每夹三平台混排；只同步收藏项
+/// 元数据（绝不含视频缓存）。删除用 tombstone + updatedAt 防跨机复活。
 abstract final class UnifiedFavRepo {
-  static const String _key = 'shortVideoUnifiedFav';
+  static const String _key = 'shortVideoUnifiedFavFolders';
+  static const String _legacyKey = 'shortVideoUnifiedFav';
+  static const String _remoteFile = 'unified_favorites.json';
 
   static void Function()? onChanged;
-
-  static void _notifyChanged() {
-    final callback = onChanged;
-    if (callback != null) callback();
+  static void _notify() {
+    final cb = onChanged;
+    if (cb != null) cb();
   }
 
-  static List<PlaylistItem> load() {
+  static _UnifiedState _loadState() {
     try {
-      final Object? raw = GStorage.localCache.get(_key, defaultValue: '');
-      if (raw is! String || raw.isEmpty) return [];
-      final Object? decoded = jsonDecode(raw);
-      if (decoded is! List) return [];
-      final items = <PlaylistItem>[];
-      for (final entry in decoded) {
-        if (entry is! Map) continue;
-        final item = PlaylistItem.fromJson(entry.cast<String, dynamic>());
-        if (item != null) items.add(item);
+      final raw = GStorage.localCache.get(_key, defaultValue: '');
+      if (raw is String && raw.isNotEmpty) {
+        final dec = jsonDecode(raw);
+        if (dec is Map) {
+          final folders = <UnifiedFolder>[];
+          final fr = dec['folders'];
+          if (fr is List) {
+            for (final e in fr) {
+              if (e is Map) {
+                final f = UnifiedFolder.fromJson(e.cast<String, dynamic>());
+                if (f != null) folders.add(f);
+              }
+            }
+          }
+          final delF = <String>{
+            for (final e in (dec['delFolders'] as List? ?? const []))
+              '$e',
+          };
+          final delI = <String>{
+            for (final e in (dec['delItems'] as List? ?? const [])) '$e',
+          };
+          return _UnifiedState(folders, delF, delI);
+        }
       }
-      return items;
-    } catch (_) {
-      return [];
-    }
+    } catch (_) {}
+    return _UnifiedState(<UnifiedFolder>[], <String>{}, <String>{});
   }
 
-  static void save(List<PlaylistItem> items) {
+  static void _saveState(_UnifiedState s) {
     try {
       GStorage.localCache.put(
         _key,
-        jsonEncode(items.map((e) => e.toJson()).toList()),
+        jsonEncode(<String, dynamic>{
+          'folders': s.folders.map((e) => e.toJson()).toList(),
+          'delFolders': s.delFolders.toList(),
+          'delItems': s.delItems.toList(),
+        }),
       );
     } catch (_) {}
   }
 
-  /// 追加去重（同一条已在里面就跳过；只补齐 cid 的也计 1）。返回新增条数。
-  static int add(Iterable<PlaylistItem> items) {
-    final current = load();
-    final indexByKey = <String, int>{
-      for (var i = 0; i < current.length; i++) current[i].key: i,
-    };
-    var added = 0;
-    var upgraded = 0;
-    for (final item in items) {
-      final at = indexByKey[item.key];
-      if (at != null) {
-        final existing = current[at];
-        if (existing.isBili && existing.cid == null && item.cid != null) {
-          current[at] = PlaylistItem(
-            type: existing.type,
-            title: existing.title,
-            author: existing.author,
-            cover: existing.cover,
-            durationMs: existing.durationMs,
-            bvid: existing.bvid,
-            cid: item.cid,
-          );
-          upgraded++;
+  /// 老单清单（key shortVideoUnifiedFav，纯 PlaylistItem 数组）迁移成「默认收藏夹」。
+  static void _migrateLegacyIfNeeded() {
+    final s = _loadState();
+    if (s.folders.isNotEmpty) return;
+    try {
+      final raw = GStorage.localCache.get(_legacyKey, defaultValue: '');
+      if (raw is! String || raw.isEmpty) return;
+      final dec = jsonDecode(raw);
+      if (dec is! List) return;
+      final items = <PlaylistItem>[];
+      for (final e in dec) {
+        if (e is Map) {
+          final it = PlaylistItem.fromJson(e.cast<String, dynamic>());
+          if (it != null) items.add(it);
         }
-        continue;
       }
-      indexByKey[item.key] = current.length;
-      current.add(item);
-      added++;
+      if (items.isEmpty) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      s.folders.add(
+        UnifiedFolder(
+          id: 'default',
+          name: '默认收藏夹',
+          createdAt: now,
+          updatedAt: now,
+          items: items,
+        ),
+      );
+      _saveState(s);
+    } catch (_) {}
+  }
+
+  static List<UnifiedFolder> listFolders() {
+    _migrateLegacyIfNeeded();
+    return _loadState().folders;
+  }
+
+  static UnifiedFolder? folderById(String id) {
+    for (final f in listFolders()) {
+      if (f.id == id) return f;
     }
-    if (added > 0 || upgraded > 0) {
-      save(current);
-      _notifyChanged();
+    return null;
+  }
+
+  static int folderCount() => listFolders().length;
+
+  static void _push() {
+    unawaited(UnifiedFavSync.push());
+  }
+
+  static String createFolder(String name) {
+    final s = _loadState();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final id = 'f${now}${s.folders.length}';
+    s.folders.add(
+      UnifiedFolder(
+        id: id,
+        name: name.trim().isEmpty ? '新收藏夹' : name.trim(),
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    _saveState(s);
+    _notify();
+    _push();
+    return id;
+  }
+
+  static void renameFolder(String id, String name) {
+    final s = _loadState();
+    for (final f in s.folders) {
+      if (f.id == id) {
+        final n = name.trim();
+        if (n.isNotEmpty) f.name = n;
+        f.updatedAt = DateTime.now().millisecondsSinceEpoch;
+        break;
+      }
     }
-    return added + upgraded;
+    _saveState(s);
+    _notify();
+    _push();
   }
 
-  static void remove(String key) {
-    final current = load()..removeWhere((e) => e.key == key);
-    save(current);
-    _notifyChanged();
+  static void deleteFolder(String id) {
+    final s = _loadState();
+    s.folders.removeWhere((f) => f.id == id);
+    s.delFolders.add(id);
+    _saveState(s);
+    _notify();
+    _push();
   }
 
-  static bool contains(String key) => load().any((e) => e.key == key);
-
-  static void clear() {
-    save([]);
-    _notifyChanged();
+  /// 返回新增条数（同夹内按 key 去重）。
+  static int addItems(String folderId, Iterable<PlaylistItem> items) {
+    final s = _loadState();
+    var folder = s.folders.firstWhere(
+      (f) => f.id == folderId,
+      orElse: () {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final f = UnifiedFolder(
+          id: folderId,
+          name: '默认收藏夹',
+          createdAt: now,
+          updatedAt: now,
+        );
+        s.folders.add(f);
+        return f;
+      },
+    );
+    final existing = <String>{for (final it in folder.items) it.key};
+    var added = 0;
+    for (final it in items) {
+      if (existing.add(it.key)) {
+        folder.items.add(it);
+        added++;
+      }
+    }
+    if (added > 0) {
+      folder.updatedAt = DateTime.now().millisecondsSinceEpoch;
+      _saveState(s);
+      _notify();
+      _push();
+    }
+    return added;
   }
 
-  static int get length => load().length;
+  /// 加进「默认收藏夹」（没有就自动建一个）。给不便选夹的入口用。
+  static int addToDefault(Iterable<PlaylistItem> items) {
+    final list = listFolders();
+    final id = list.isEmpty ? createFolder('默认收藏夹') : list.first.id;
+    return addItems(id, items);
+  }
+
+  static void removeItem(String folderId, String key) {
+    final s = _loadState();
+    for (final f in s.folders) {
+      if (f.id == folderId) {
+        f.items.removeWhere((e) => e.key == key);
+        f.updatedAt = DateTime.now().millisecondsSinceEpoch;
+        break;
+      }
+    }
+    s.delItems.add('$folderId|$key');
+    _saveState(s);
+    _notify();
+    _push();
+  }
+
+  /// 从远端拉取并并集合并到本地（页面打开时调用），返回是否有变化。
+  static Future<bool> pullMerge() async {
+    final remote = await UnifiedFavSync.pull();
+    if (remote == null) return false;
+    final s = _loadState();
+    var changed = false;
+    // 应用远端删除
+    for (final id in remote.delFolders) {
+      if (s.folders.any((f) => f.id == id)) {
+        s.folders.removeWhere((f) => f.id == id);
+        changed = true;
+      }
+      s.delFolders.add(id);
+    }
+    for (final ek in remote.delItems) {
+      final idx = ek.indexOf('|');
+      if (idx <= 0) continue;
+      final fid = ek.substring(0, idx);
+      final ikey = ek.substring(idx + 1);
+      s.delItems.add(ek);
+      for (final f in s.folders) {
+        if (f.id == fid && f.items.any((e) => e.key == ikey)) {
+          f.items.removeWhere((e) => e.key == ikey);
+          changed = true;
+        }
+      }
+    }
+    // 应用远端文件夹
+    for (final rfold in remote.folders) {
+      if (s.delFolders.contains(rfold.id)) continue;
+      UnifiedFolder? local;
+      for (final f in s.folders) {
+        if (f.id == rfold.id) {
+          local = f;
+          break;
+        }
+      }
+      if (local == null) {
+        s.folders.add(rfold);
+        changed = true;
+      } else {
+        if (rfold.updatedAt > local.updatedAt) {
+          local.name = rfold.name;
+          local.updatedAt = rfold.updatedAt;
+          changed = true;
+        }
+        final have = <String>{for (final it in local.items) it.key};
+        for (final it in rfold.items) {
+          final ek = '${local.id}|${it.key}';
+          if (s.delItems.contains(ek)) continue;
+          if (have.add(it.key)) {
+            local.items.add(it);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) {
+      _saveState(s);
+      _notify();
+    }
+    return changed;
+  }
 }
 
-/// 统一收藏页：三平台混排、可播、可删、可清空。
+/// 统一收藏夹的 WebDAV 同步（复用 ShortVideoSync 的同一 WebDAV client）。
+abstract final class UnifiedFavSync {
+  static const String _remoteFile = 'unified_favorites.json';
+
+  static Future<void> push() async {
+    try {
+      final s = UnifiedFavRepo._loadState();
+      await ShortVideoSync.writeNamed(_remoteFile, s.toJson());
+    } catch (_) {}
+  }
+
+  static Future<_UnifiedState?> pull() async {
+    try {
+      final map = await ShortVideoSync.readNamed(_remoteFile);
+      if (map == null) return null;
+      final folders = <UnifiedFolder>[];
+      final fr = map['folders'];
+      if (fr is List) {
+        for (final e in fr) {
+          if (e is Map) {
+            final f = UnifiedFolder.fromJson(e.cast<String, dynamic>());
+            if (f != null) folders.add(f);
+          }
+        }
+      }
+      final delF = <String>{
+        for (final e in (map['delFolders'] as List? ?? const [])) '$e',
+      };
+      final delI = <String>{
+        for (final e in (map['delItems'] as List? ?? const [])) '$e',
+      };
+      return _UnifiedState(folders, delF, delI);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+extension _UnifiedStateJson on _UnifiedState {
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'folders': folders.map((e) => e.toJson()).toList(),
+    'delFolders': delFolders.toList(),
+    'delItems': delItems.toList(),
+  };
+}
+
+/// 统一收藏页：先列收藏夹，点进去看三平台混排。
 class UnifiedFavoritesPage extends StatefulWidget {
-  const UnifiedFavoritesPage({super.key, this.currentKey, this.onPlay});
-
-  final String? currentKey;
-  final void Function(List<QueueEntry> entries, int index)? onPlay;
-
+  const UnifiedFavoritesPage({super.key});
   @override
   State<UnifiedFavoritesPage> createState() => _UnifiedFavoritesPageState();
 }
 
 class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
+  List<UnifiedFolder> _folders = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+    unawaited(_pull());
+  }
+
+  void _reload() {
+    if (!mounted) return;
+    setState(() => _folders = UnifiedFavRepo.listFolders());
+  }
+
+  Future<void> _pull() async {
+    final changed = await UnifiedFavRepo.pullMerge();
+    if (changed && mounted) _reload();
+  }
+
+  Future<void> _create() async {
+    final name = await _askName('新建收藏夹', '');
+    if (name == null) return;
+    UnifiedFavRepo.createFolder(name);
+    _reload();
+  }
+
+  Future<void> _rename(UnifiedFolder f) async {
+    final name = await _askName('重命名收藏夹', f.name);
+    if (name == null) return;
+    UnifiedFavRepo.renameFolder(f.id, name);
+    _reload();
+  }
+
+  Future<void> _delete(UnifiedFolder f) async {
+    UnifiedFavRepo.deleteFolder(f.id);
+    _reload();
+  }
+
+  Future<String?> _askName(String title, String init) async {
+    final ctrl = TextEditingController(text: init);
+    final res = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '收藏夹名称'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, ctrl.text),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    return res;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('统一收藏'),
+        actions: [
+          IconButton(
+            tooltip: '与 WebDAV 同步',
+            onPressed: () => unawaited(_pull()),
+            icon: const Icon(Icons.sync),
+          ),
+          IconButton(
+            tooltip: '新建收藏夹',
+            onPressed: _create,
+            icon: const Icon(Icons.create_new_folder_outlined),
+          ),
+        ],
+      ),
+      body: _folders.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 32),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.collections_bookmark_outlined, size: 44,
+                        color: theme.colorScheme.onSurfaceVariant),
+                    const SizedBox(height: 12),
+                    Text('还没有收藏夹', style: theme.textTheme.titleSmall),
+                    const SizedBox(height: 8),
+                    Text(
+                      '点右上「新建收藏夹」建一个；在抖音/TikTok/B站收藏里多选后点「加入统一收藏」就能存进来。',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : ListView.separated(
+              itemCount: _folders.length,
+              separatorBuilder: (_, _) => const Divider(height: 1),
+              itemBuilder: (c, i) {
+                final f = _folders[i];
+                return ListTile(
+                  leading: const Icon(Icons.folder_outlined),
+                  title: Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text('${f.items.length} 个视频'),
+                  trailing: PopupMenuButton<String>(
+                    onSelected: (v) {
+                      if (v == 'rename') _rename(f);
+                      if (v == 'delete') _delete(f);
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'rename', child: Text('重命名')),
+                      PopupMenuItem(value: 'delete', child: Text('删除收藏夹')),
+                    ],
+                  ),
+                  onTap: () async {
+                    await Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => UnifiedFolderPage(folderId: f.id),
+                      ),
+                    );
+                    _reload();
+                  },
+                );
+              },
+            ),
+    );
+  }
+}
+
+/// 某个收藏夹详情页：三平台混排、可播、可移出。
+class UnifiedFolderPage extends StatefulWidget {
+  const UnifiedFolderPage({super.key, required this.folderId});
+  final String folderId;
+  @override
+  State<UnifiedFolderPage> createState() => _UnifiedFolderPageState();
+}
+
+class _UnifiedFolderPageState extends State<UnifiedFolderPage> {
   List<PlaylistItem> _items = [];
+  String _name = '收藏夹';
 
   @override
   void initState() {
@@ -125,7 +543,11 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
 
   void _reload() {
     if (!mounted) return;
-    setState(() => _items = UnifiedFavRepo.load());
+    final f = UnifiedFavRepo.folderById(widget.folderId);
+    setState(() {
+      _items = List<PlaylistItem>.of(f?.items ?? const []);
+      _name = f?.name ?? '收藏夹';
+    });
   }
 
   void _play(int index) {
@@ -141,126 +563,59 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
       SmartDialog.showToast('收藏里没有可播放的条目');
       return;
     }
-    final at = start.clamp(0, entries.length - 1);
-    final onPlay = widget.onPlay;
-    if (onPlay != null) {
-      onPlay(entries, at);
-      Navigator.of(context).maybePop();
-      return;
-    }
-    unawaited(openShortVideoQueue(entries, at, replaceCurrent: true));
+    unawaited(
+      openShortVideoQueue(entries, start.clamp(0, entries.length - 1),
+          replaceCurrent: true),
+    );
   }
 
   void _remove(PlaylistItem item) {
-    UnifiedFavRepo.remove(item.key);
+    UnifiedFavRepo.removeItem(widget.folderId, item.key);
     _reload();
-  }
-
-  void _move(int from, int to) {
-    if (from < 0 || from >= _items.length) return;
-    if (to < 0 || to >= _items.length) return;
-    final next = List<PlaylistItem>.of(_items);
-    final item = next.removeAt(from);
-    next.insert(to, item);
-    UnifiedFavRepo.save(next);
-    UnifiedFavRepo.onChanged?.call();
-    setState(() => _items = next);
-  }
-
-  Future<void> _clear() async {
-    if (_items.isEmpty) return;
-    UnifiedFavRepo.clear();
-    _reload();
-    SmartDialog.showToast('已清空统一收藏');
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(
-        title: Text('统一收藏 ${_items.length}'),
-        actions: [
-          IconButton(
-            tooltip: '清空',
-            onPressed: _items.isEmpty ? null : _clear,
-            icon: const Icon(Icons.delete_outline),
-          ),
-        ],
-      ),
+      appBar: AppBar(title: Text('$_name（${_items.length}）')),
       body: _items.isEmpty
-          ? _empty(theme)
-          : ReorderableListView.builder(
-              buildDefaultDragHandles: false,
+          ? Center(child: Text('这个收藏夹还是空的', style: theme.textTheme.bodyMedium))
+          : ListView.builder(
               itemCount: _items.length,
-              onReorderItem: _move,
-              itemBuilder: (context, index) {
-                final item = _items[index];
-                final isCurrent = item.key == widget.currentKey;
+              itemBuilder: (c, i) {
+                final item = _items[i];
                 return ListTile(
-                  key: ValueKey(item.key),
-                  onTap: () => _play(index),
-                  selected: isCurrent,
-                  selectedTileColor: theme.colorScheme.primary.withValues(
-                    alpha: 0.12,
-                  ),
+                  onTap: () => _play(i),
                   leading: ClipRRect(
                     borderRadius: BorderRadius.circular(6),
                     child: SizedBox(
                       width: 48,
                       height: 64,
                       child: item.cover.isEmpty
-                          ? Container(
-                              color: theme.dividerColor.withValues(alpha: 0.1),
-                            )
+                          ? Container(color: theme.dividerColor.withValues(alpha: 0.1))
                           : Image.network(
                               item.cover,
                               fit: BoxFit.cover,
                               cacheWidth: 180,
                               errorBuilder: (_, _, _) => Container(
-                                color: theme.dividerColor.withValues(
-                                  alpha: 0.1,
-                                ),
+                                color: theme.dividerColor.withValues(alpha: 0.1),
                               ),
                             ),
                     ),
                   ),
-                  title: Text(
-                    item.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                  title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                   subtitle: Text(
                     '${item.platformLabel} · ${item.durationText}'
                     '${item.author.isEmpty ? '' : ' · ${item.author}'}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ReorderableDragStartListener(
-                        index: index,
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 8,
-                          ),
-                          child: Icon(Icons.drag_handle, size: 20),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: '移出统一收藏',
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 34,
-                          minHeight: 34,
-                        ),
-                        onPressed: () => _remove(item),
-                        icon: const Icon(Icons.remove_circle_outline, size: 18),
-                      ),
-                    ],
+                  trailing: IconButton(
+                    tooltip: '移出',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => _remove(item),
+                    icon: const Icon(Icons.remove_circle_outline, size: 18),
                   ),
                 );
               },
@@ -274,35 +629,6 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
             icon: const Icon(Icons.play_arrow),
             label: Text('播放全部 ${_items.length} 条'),
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _empty(ThemeData theme) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 32),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.bookmark_border,
-              size: 44,
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(height: 12),
-            Text('统一收藏还是空的', style: theme.textTheme.titleSmall),
-            const SizedBox(height: 8),
-            Text(
-              '在抖音收藏、TikTok 收藏、B 站收藏里多选后点「加入统一收藏」，'
-              '三个平台的视频会长期存在这里，混排连着播。',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
         ),
       ),
     );

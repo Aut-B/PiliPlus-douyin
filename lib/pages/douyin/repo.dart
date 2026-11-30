@@ -395,6 +395,35 @@ abstract final class ShortVideoSync {
     await client.write(deltaPath, utf8.encode(jsonEncode(delta.toJson())));
   }
 
+  /// 同一 ShortVideo 目录下按文件名读写任意 JSON（供统一收藏夹同步用）。
+  static String namedPath(String fileName) {
+    final path = remotePath;
+    return '${path.substring(0, path.lastIndexOf('/') + 1)}$fileName';
+  }
+
+  /// 远端没有该文件时返回 null（best-effort，不抛错，避免同步失败影响播放）。
+  static Future<Map<String, dynamic>?> readNamed(String fileName) async {
+    if (!configured) return null;
+    try {
+      final client = await _client();
+      final data = await client.read(namedPath(fileName));
+      final decoded = jsonDecode(utf8.decode(data));
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> writeNamed(
+    String fileName,
+    Map<String, dynamic> json,
+  ) async {
+    if (!configured) return;
+    final client = await _client();
+    await client.write(namedPath(fileName), utf8.encode(jsonEncode(json)));
+  }
+
   /// 读快照 + 增量，合并出「远端当前视图」。
   ///
   /// 删除按时间戳判新旧：删除时间不早于条目更新时间才生效，避免把别的设备
