@@ -519,6 +519,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 回前台后等原生关闭 PiP 的有界轮询，让页内画面尽快恢复。
   Timer? _pipFrameWatch;
 
+  /// 174: PiP 卡死兜底看门狗。PiP 活跃时盯着播放位置，位置连续多拍不推进
+  /// 就自动重建播放器/纹理（surface）来恢复，免去「画中画卡一次必须重启 App」。
+  Timer? _pipStallWatch;
+  int _pipStallLastPosMs = -1;
+  int _pipStallTicks = 0;
+  int _pipStallRecoveries = 0;
+
   /// `ui-block` 事件按 stage/step 限流，避免持续卡顿把日志刷爆。
   final Map<String, int> _uiBlockLoggedAt = <String, int>{};
 
@@ -649,6 +656,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _stopPipTicker();
     _pipFrameWatch?.cancel();
     _pipFrameWatch = null;
+    _pipStallWatch?.cancel();
+    _pipStallWatch = null;
     _chromeTimer?.cancel();
     _commentsSession++;
     _firstFrameWatchdog?.cancel();
@@ -3391,6 +3400,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// active 回调；回到前台且 PiP 没起来时会立即恢复。
   void _syncFrameConsumer(String reason) {
     if (_disposed) return;
+    _syncPipStallWatch();
     if (Platform.isAndroid) {
       // Android 的 PiP 是整个 Activity 进入小窗，Flutter texture 仍是唯一
       // 画面来源；不能套用 iOS 的停页内采样逻辑，否则小窗会变黑。
@@ -3458,6 +3468,83 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   }
 
   /// 字段形状与 pl_player 的 `_iosPipState()` 对齐；position/duration 用毫秒。
+  /// 174: PiP 活跃时盯播放位置。PiP surface 卡死（画面冻住但状态仍「在播」）时
+  /// 位置会停止推进；连续 4 拍不前进就自动重建播放器/纹理（surface）恢复，免去
+  /// 「卡一次必须重启 App」。只重建、不改播放逻辑，最多尝试 2 次防抖。
+  void _syncPipStallWatch() {
+    if (_disposed || !IOSPipHelper.isActive) {
+      _pipStallWatch?.cancel();
+      _pipStallWatch = null;
+      _pipStallLastPosMs = -1;
+      _pipStallTicks = 0;
+      return;
+    }
+    if (_pipStallWatch != null) return;
+    _pipStallRecoveries = 0;
+    _pipStallLastPosMs = _player.positionInMilliseconds;
+    _pipStallWatch = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_disposed || _leaving || !IOSPipHelper.isActive) {
+        timer.cancel();
+        _pipStallWatch = null;
+        return;
+      }
+      if (_opening || _recovering) return;
+      final pos = _player.positionInMilliseconds;
+      final playing = _player.playerStatus.isPlaying;
+      final buffering = _player.isBuffering.value;
+      if (!playing || buffering) {
+        _pipStallLastPosMs = pos;
+        _pipStallTicks = 0;
+        return;
+      }
+      if (pos > _pipStallLastPosMs + 300) {
+        _pipStallLastPosMs = pos;
+        _pipStallTicks = 0;
+        return;
+      }
+      _pipStallTicks += 1;
+      DiagProbe.event('pip-stall-tick', <String, Object?>{
+        'index': _index,
+        'posMs': pos,
+        'ticks': _pipStallTicks,
+        'recoveries': _pipStallRecoveries,
+      });
+      if (_pipStallTicks < 4) return;
+      _pipStallTicks = 0;
+      if (_pipStallRecoveries >= 2) {
+        DiagProbe.event('pip-stall-giveup', <String, Object?>{
+          'index': _index,
+          'posMs': pos,
+        });
+        return;
+      }
+      _pipStallRecoveries += 1;
+      DiagProbe.event('pip-stall-recover', <String, Object?>{
+        'index': _index,
+        'attempt': _pipStallRecoveries,
+        'posMs': pos,
+      });
+      _pipStallLastPosMs = pos;
+      unawaited(_recoverPipStall(_pipStallRecoveries));
+    });
+  }
+
+  Future<void> _recoverPipStall(int attempt) async {
+    if (_recovering || _opening || _disposed || _leaving) return;
+    _recovering = true;
+    try {
+      final ok = await _rebuildPlayerInstance(
+        index: _index,
+        reason: 'pip-stall',
+        openSource: 'pip-stall-recover',
+        retry: attempt,
+      );
+      if (ok && mounted && !_disposed) _publishPipState();
+    } finally {
+      _recovering = false;
+    }
+  }
+
   void _publishPipState([int? positionMs]) {
     if (_disposed || !mounted || !IOSPipHelper.needsUpdate) return;
     final isPlaying = _player.playerStatus.isPlaying;
