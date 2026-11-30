@@ -525,6 +525,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   int _pipStallLastPosMs = -1;
   int _pipStallTicks = 0;
   int _pipStallRecoveries = 0;
+  // Android: PiP 退出后短暂窗口内做一次"渲染/推进"健康校验，冻结或纹理丢失则重建表面，
+  // 覆盖"从画中画返回白帧/卡住"（对照 iOS PiP 看门狗，安卓 PiP 是整 Activity 进小窗）。
+  Timer? _pipReturnWatch;
+  int _pipReturnRecoveries = 0;
 
   /// 173: 前台「UI 播放态 vs mpv 真实 pause」一致性看门狗。UI 显示在播但 mpv
   /// 实际 paused（无故暂停）时自动 play() 恢复、免双击；UI 落后真实态也纠正。
@@ -664,6 +668,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _pipFrameWatch = null;
     _pipStallWatch?.cancel();
     _pipStallWatch = null;
+    _pipReturnWatch?.cancel();
+    _pipReturnWatch = null;
     _consistencyWatch?.cancel();
     _consistencyWatch = null;
     _chromeTimer?.cancel();
@@ -3150,6 +3156,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _chromeTimer = null;
       setState(() => _isPipLayout = true);
       _syncAndroidPipActions(force: true);
+      // 进小窗：取消"退出校验"，并启动 PiP 卡死看门狗（安卓 PiP 是整 Activity 进小窗）。
+      _pipReturnWatch?.cancel();
+      _pipReturnWatch = null;
+      _syncFrameConsumer('android-pip-enter');
     } else {
       final restoreChrome = _chromeVisibleBeforePip;
       setState(() {
@@ -3158,6 +3168,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       });
       _pipActionSig = null;
       if (restoreChrome) _scheduleChromeHide();
+      // 退回全屏：有界健康校验，白帧/冻结则自动重建表面恢复。
+      _armAndroidPipReturnCheck();
     }
     DiagProbe.event('android-pip-layout', <String, Object?>{
       'pip': isPip,
@@ -3523,8 +3535,12 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     }
   }
 
+  /// PiP 恢复看门狗是否应生效：iOS 原生 active，或安卓处于 PiP 布局（整 Activity 进小窗）。
+  bool get _pipWatchActive =>
+      IOSPipHelper.isActive || (Platform.isAndroid && _isPipLayout);
+
   void _syncPipStallWatch() {
-    if (_disposed || !IOSPipHelper.isActive) {
+    if (_disposed || !_pipWatchActive) {
       _pipStallWatch?.cancel();
       _pipStallWatch = null;
       _pipStallLastPosMs = -1;
@@ -3535,7 +3551,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _pipStallRecoveries = 0;
     _pipStallLastPosMs = _player.positionInMilliseconds;
     _pipStallWatch = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (_disposed || _leaving || !IOSPipHelper.isActive) {
+      if (_disposed || _leaving || !_pipWatchActive) {
         timer.cancel();
         _pipStallWatch = null;
         return;
@@ -3595,6 +3611,73 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     } finally {
       _recovering = false;
     }
+  }
+
+  /// 安卓：从画中画退回全屏后，做一次有界健康校验——纹理 id 丢失或"应在播但位置冻结"，
+  /// 自动重建播放器/纹理（surface）恢复，免重启；健康则立即结束，不干扰正常返回。
+  /// 只在退回全屏后约 2s 内跑，最多重建 1 次，防抖。
+  void _armAndroidPipReturnCheck() {
+    if (!Platform.isAndroid || _disposed || _leaving) return;
+    _pipReturnWatch?.cancel();
+    _pipReturnWatch = null;
+    _pipReturnRecoveries = 0;
+    final startPos = _player.positionInMilliseconds;
+    var ticks = 0;
+    _pipReturnWatch = Timer.periodic(const Duration(milliseconds: 500), (timer) {
+      ticks++;
+      if (_disposed || _leaving) {
+        timer.cancel();
+        _pipReturnWatch = null;
+        return;
+      }
+      // 又进回小窗：交给 PiP 卡死看门狗，这里收手。
+      if (_isPipLayout) {
+        timer.cancel();
+        _pipReturnWatch = null;
+        return;
+      }
+      // 正在 open/recover：窗口作废，别和市场操作抢。
+      if (_opening || _recovering || _pendingOpenIndex != null) {
+        timer.cancel();
+        _pipReturnWatch = null;
+        return;
+      }
+      final texId = _player.videoController?.id.value;
+      final texLost = texId == null || texId == 0;
+      final loaded = _player.dataStatus.value == DataStatus.loaded;
+      final playing =
+          _player.playerStatus.isPlaying && !_player.isBuffering.value;
+      final pos = _player.positionInMilliseconds;
+      final advanced = pos - startPos;
+      // 健康：纹理有效，且"不该在播(暂停/未加载)"或"在播且位置确实推进"。
+      if (!texLost && (!playing || advanced > 300)) {
+        timer.cancel();
+        _pipReturnWatch = null;
+        return;
+      }
+      if (ticks < 4) return; // 约 2s 观察窗，避开返回瞬间的缓冲/重绘
+      timer.cancel();
+      _pipReturnWatch = null;
+      if (_pipReturnRecoveries >= 1) return;
+      _pipReturnRecoveries += 1;
+      DiagProbe.event('android-pip-return-recover', <String, Object?>{
+        'index': _index,
+        'texLost': texLost,
+        'loaded': loaded,
+        'playing': playing,
+        'advancedMs': advanced,
+        'textureId': texId,
+        'positionMs': pos,
+      });
+      unawaited(
+        _rebuildPlayerInstance(
+          index: _index,
+          reason: 'android-pip-return',
+          openSource: 'android-pip-return',
+          retry: _pipReturnRecoveries,
+        ),
+      );
+    });
   }
 
   void _publishPipState([int? positionMs]) {
