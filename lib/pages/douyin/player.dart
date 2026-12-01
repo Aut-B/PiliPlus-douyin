@@ -3356,9 +3356,20 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     await PiliRootScan.run();
     final path = await DiagProbe.exportAndShare();
     if (!mounted) return;
-    SmartDialog.showToast(
-      path == null ? '没有可导出的诊断文件' : '诊断包已生成：${path.split('/').last}',
-    );
+    // 176: 安卓落公共目录，必须把「去哪找」直接告诉用户，不能只报文件名。
+    final String toast;
+    if (path == null) {
+      toast = '没有可导出的诊断文件';
+    } else if (Platform.isAndroid) {
+      // 只有真的落在公共目录时才指引用户去 Download 找；复制失败仍是私有路径，
+      // 就如实说明取不出，不能骗他去找一个不存在的文件。
+      toast = path.startsWith('Download/') || path.contains('/Download/')
+          ? '诊断包已存到：$path\n（文件管理 → Download/PiliPlus 里找，可直接发出来）'
+          : '诊断包已生成（App 私有目录，公共目录复制失败）：${path.split('/').last}';
+    } else {
+      toast = '诊断包已生成：${path.split('/').last}';
+    }
+    SmartDialog.showToast(toast);
   }
 
   /// 启动画中画状态推送。
@@ -3494,8 +3505,14 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 173: 前台「UI 播放态 vs mpv 真实 pause」一致性看门狗。
   void _startPlaybackConsistencyWatch() {
     _consistencyWatch?.cancel();
+    // 176: 这一拍要同步读 mpv 的 pause（主线程 FFI）。6S 上再叠 Flare 主页刷新时，
+    // 1.5s 一次的同步读会被放大成可见卡顿；低内存机型放宽到 3s。
+    // 仍能自动恢复「无故暂停」，只是确认更慢一点；判据与动作完全不变。
+    final period = ShortVideoPerf.lowMemory
+        ? const Duration(milliseconds: 3000)
+        : const Duration(milliseconds: 1500);
     _consistencyWatch = Timer.periodic(
-      const Duration(milliseconds: 1500),
+      period,
       (_) => _onPlaybackConsistencyTick(),
     );
   }

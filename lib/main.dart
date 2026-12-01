@@ -96,6 +96,15 @@ Future<void> _initAppPath() async {
 void main() async {
   ScaledWidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  // 176: 6S(2GB) 内存是硬约束。Flutter 默认图片缓存上限 100MB / 1000 张，
+  // 和 Flare 主页刷新并发时两边的图片缓存叠加会把 PiliPlus 逼到 jetsam 边缘，
+  // 表现就是播放/画中画变卡甚至被杀。低内存机型把上限压到 1/4，
+  // 只影响封面等缩略图的缓存命中率，不影响播放清晰度与解码路径。
+  final imageCache = PaintingBinding.instance.imageCache;
+  if (imageCache.maximumSizeBytes > 28 * 1024 * 1024) {
+    imageCache.maximumSizeBytes = 28 * 1024 * 1024;
+    imageCache.maximumSize = 200;
+  }
   await _initAppPath();
   try {
     await GStorage.init();
