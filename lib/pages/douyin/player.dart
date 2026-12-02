@@ -817,6 +817,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     bool force = false,
     bool uncachedResolve = false,
     int? firstFrameDeadlineMs,
+    // 177: 续播位置。PiP 卡死重建 / 首帧自愈重建时，如果不带位置，
+    // 整条会从 0 重开——15PM 上表现就是「播到几秒又从头播同一条」，
+    // 必须返回视频页手动播才恢复。带位置就原地接着播。
+    int? resumeFromMs,
   }) async {
     if (_disposed || _leaving || _queue.isEmpty) {
       _diagSwitchBlocked(
@@ -1016,6 +1020,23 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         openError = 'no-media';
         _openMediaMissing = true;
         setState(() => _error = '解析不出播放地址');
+        // 177: 自动连播/列表循环/随机到这一条解析不出地址时，不能就地停住——
+        // 那正是「播到列表某条就停了、不再循环」的真因。按当前模式继续跳下一条，
+        // 由 _skipToNext 的连续失败上限兜底（连坏 N 条才停并给提示）。
+        // 手动点播/手动切条仍如实停在报错，不替用户擅自换片。
+        final autoFlow = source != 'initial' &&
+            source != 'playlist-select' &&
+            source != 'previous' &&
+            source != 'next';
+        if (autoFlow) {
+          DiagProbe.event('open-no-media-skip', <String, Object?>{
+            'index': target,
+            'source': source,
+            'mode': _shuffle ? 'shuffle' : _repeat.name,
+            'queueLength': _queue.length,
+          });
+          unawaited(_skipToNext('no-media-auto'));
+        }
         return;
       }
       // 自动连播会优先吃预取结果，手动选播通常重新解析；把来源与是否本地
@@ -1275,6 +1296,39 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       }
       // UI 的播放状态跟 mpv 实际状态对齐：还停着就如实显示暂停，别显示「在播」。
       _isPlaying.value = pausedProp != 'yes';
+      // 177: 续播。重建/自愈后不从头播，跳到卡住那一刻接着播。
+      // 必须放在 play() 之后：mpv 在 play 状态下的 seek 才会真正解码该位置，
+      // 暂停态 seek 只会把位置标记改掉、画面仍停着，看起来还是「黑着/卡着」。
+      if (resumeFromMs != null && resumeFromMs > 1500) {
+        final target = resumeFromMs;
+        final durationMs = _player.durationInMilliseconds;
+        // 别把已播完的条目 seek 到片尾之外（会立刻触发 completed 形成跳条风暴）。
+        final safeMs = durationMs > 0 && target > durationMs - 1000
+            ? (durationMs - 1000).clamp(0, durationMs)
+            : target;
+        if (safeMs > 1500) {
+          try {
+            await _player.seekTo(Duration(milliseconds: safeMs));
+            DiagProbe.event('resume-seek', <String, Object?>{
+              'index': target,
+              'source': source,
+              'resumeMs': safeMs,
+              'requestedMs': target,
+              'durationMs': durationMs,
+              'isPlaying': _player.playerStatus.isPlaying,
+            });
+            _isPlaying.value = _mpvProp('pause') != 'yes';
+            _pushProgress(force: true);
+          } catch (error) {
+            DiagProbe.event('resume-seek', <String, Object?>{
+              'index': target,
+              'source': source,
+              'ok': false,
+              'error': '$error',
+            });
+          }
+        }
+      }
       // 156：从这一刻起轮询解码就绪，配合原生 first-frame 把首帧耗时拆两段。
       _startDecoderReadyProbe();
       playSw.stop();
@@ -2522,9 +2576,16 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     required String reason,
     required String openSource,
     required int retry,
+    // 177: 调用方若已知道该续播到哪（PiP 卡死那一刻的位置），直接传入；
+    // 不传则在 releaseTexture 之前尽力取一次当前 position。
+    int? resumePositionMs,
   }) async {
     final sw = Stopwatch()..start();
     int? releasedTextureId;
+    // 必须在 releaseTexture 之前取：拆完播放器 position 就归零了，
+    // 那之后只能续到 0，等于从头重播。
+    final positionBeforeRelease = resumePositionMs ??
+        _player.positionInMilliseconds;
     try {
       // 与切条同一原则：共享单例不能拆，否则会把 B站/PiP 的画面一起换掉。
       // 自愈失败时留证交给看门狗放弃，不再继续拆。
@@ -2576,7 +2637,21 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       });
       // 任何一次整实例重建都把连播计数归零，下一轮从 1 开始计。
       _autoPlaysSinceRebuild = 0;
-      await _open(index, source: openSource, force: true);
+      // 177: 重建是「恢复」不是「重看」。把卡住那一刻的位置带回去续播，
+      // 否则 15PM 上 PiP 卡死重建后会从 0 重播同一条，看着像「播几秒又重播」。
+      final resumeMs = resumePositionMs ??
+          (positionBeforeRelease > 1500 ? positionBeforeRelease : null);
+      DiagProbe.event('auto-recover-resume', <String, Object?>{
+        'index': index,
+        'reason': reason,
+        'resumeMs': resumeMs,
+      });
+      await _open(
+        index,
+        source: openSource,
+        force: true,
+        resumeFromMs: resumeMs,
+      );
       return true;
     } catch (error) {
       DiagProbe.event('auto-recover-failed', <String, Object?>{
@@ -3617,12 +3692,15 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   Future<void> _recoverPipStall(int attempt) async {
     if (_recovering || _opening || _disposed || _leaving) return;
     _recovering = true;
+    // 177: 记下卡住那一刻的位置，重建后从这儿续播（否则从 0 重播同一条）。
+    final stallPosMs = _player.positionInMilliseconds;
     try {
       final ok = await _rebuildPlayerInstance(
         index: _index,
         reason: 'pip-stall',
         openSource: 'pip-stall-recover',
         retry: attempt,
+        resumePositionMs: stallPosMs > 1500 ? stallPosMs : null,
       );
       if (ok && mounted && !_disposed) _publishPipState();
     } finally {
@@ -3692,6 +3770,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
           reason: 'android-pip-return',
           openSource: 'android-pip-return',
           retry: _pipReturnRecoveries,
+          resumePositionMs: pos > 1500 ? pos : null,
         ),
       );
     });
