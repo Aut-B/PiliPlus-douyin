@@ -426,6 +426,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
 
   /// 连续多少条拿不到首帧就停止自动跳过并提示。
   static const int _maxConsecutiveSkip = 3;
+  /// 178: PiP 判卡门槛——position 连续这么久完全没前进才算真卡死。
+  /// 旧实现只要「这 1 秒涨得不够 300ms」就记一拍，导致正常播放每 3~4 秒被误重建。
+  static const int _pipStallStuckMs = 4000;
+  /// 同一条最多自动重建几次；超过就换下一条（giveup 兜底，避免无限空转+画面冻结）。
+  static const int _pipStallMaxRecoveries = 2;
 
   /// B 站首帧总预算：6S 这类低内存老机型给 ~12s，其它机型 ~8s。
   ///
@@ -525,6 +530,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   int _pipStallLastPosMs = -1;
   int _pipStallTicks = 0;
   int _pipStallRecoveries = 0;
+  // 178: 真正卡住的起点（第一次发现 position 没前进的时刻）。0 表示未卡。
+  int _pipStallStuckSinceMs = 0;
   // Android: PiP 退出后短暂窗口内做一次"渲染/推进"健康校验，冻结或纹理丢失则重建表面，
   // 覆盖"从画中画返回白帧/卡住"（对照 iOS PiP 看门狗，安卓 PiP 是整 Activity 进小窗）。
   Timer? _pipReturnWatch;
@@ -1355,6 +1362,12 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _armPipAutoEnter('open');
       _completionArmed = true;
       _armedSession = session;
+      // 178: 每次开流成功都把 PiP 判卡基准对齐到当前位置。
+      // 换条/重建后 position 会回到 0 或跳变，旧基准留着就会把「正常起播」
+      // 误判成「连续不前进」→ 每 3~4 秒重建一次（177 的真 bug）。
+      _pipStallLastPosMs = _player.positionInMilliseconds;
+      _pipStallStuckSinceMs = 0;
+      _pipStallTicks = 0;
       _armFirstFrameWatchdog(
         session: session,
         index: target,
@@ -3631,51 +3644,105 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   bool get _pipWatchActive =>
       IOSPipHelper.isActive || (Platform.isAndroid && _isPipLayout);
 
+  /// PiP 卡死看门狗：只看**解码位置是否真的不前进**。
+  ///
+  /// 178 修误判：旧实现把「pos 相比上次基准没涨 300ms」也算一次 stall tick，
+  /// 于是 PiP 刚起播、每次 tick 只涨 ~1000ms 但基准被反复刷新/或被开流间隙打断时，
+  /// 4 拍就被判「卡死」→ 每 3~4 秒无谓重建一次解码器，用户看到的就是
+  /// 「播到几秒又重播/跳一下」，和 Flare 微读同开时更明显（重建本身就是卡顿源）。
+  /// 现在改为：把「第一次没前进」的时刻记下来，只有**连续 N 秒完全没有前进**才判卡；
+  /// 期间只要前进过就整体清零。判据不再依赖 frontFramePull / 帧更新（PiP 里恒为 false）。
   void _syncPipStallWatch() {
     if (_disposed || !_pipWatchActive) {
       _pipStallWatch?.cancel();
       _pipStallWatch = null;
       _pipStallLastPosMs = -1;
+      _pipStallStuckSinceMs = 0;
       _pipStallTicks = 0;
       return;
     }
     if (_pipStallWatch != null) return;
     _pipStallRecoveries = 0;
     _pipStallLastPosMs = _player.positionInMilliseconds;
+    _pipStallStuckSinceMs = 0;
     _pipStallWatch = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_disposed || _leaving || !_pipWatchActive) {
         timer.cancel();
         _pipStallWatch = null;
         return;
       }
-      if (_opening || _recovering) return;
+      // 开流/重建进行中：位置本来就会归零或不动，不算卡。
+      if (_opening || _recovering) {
+        _pipStallLastPosMs = _player.positionInMilliseconds;
+        _pipStallStuckSinceMs = 0;
+        _pipStallTicks = 0;
+        return;
+      }
       final pos = _player.positionInMilliseconds;
       final playing = _player.playerStatus.isPlaying;
       final buffering = _player.isBuffering.value;
+      // 暂停 / 缓冲 / 用户自己按停：都不是卡死。
       if (!playing || buffering) {
         _pipStallLastPosMs = pos;
+        _pipStallStuckSinceMs = 0;
         _pipStallTicks = 0;
         return;
       }
+      // 位置回退（换条 / 重开 / seek 回到前面）：旧基准已经比当前 pos 大，
+      // 若不重置，后续每秒都满足不了 pos > 基准+300，会被误判成连续卡死——
+      // 这正是 177 上「pos 明明 0→966→1966→3000 在走，却 tick 到 4 就重建」的成因。
+      // 回退即视为新流起点，直接以当前位置为新基准。
+      if (pos + 300 < _pipStallLastPosMs) {
+        _pipStallLastPosMs = pos;
+        _pipStallStuckSinceMs = 0;
+        _pipStallTicks = 0;
+        return;
+      }
+      // 真的前进了（>=300ms）：清零，绝不因为「涨得慢」就判卡。
       if (pos > _pipStallLastPosMs + 300) {
         _pipStallLastPosMs = pos;
+        _pipStallStuckSinceMs = 0;
         _pipStallTicks = 0;
         return;
       }
+      // 没前进：从第一次没前进开始计时，连续 _pipStallStuckMs 才判卡。
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (_pipStallStuckSinceMs == 0) {
+        _pipStallStuckSinceMs = nowMs;
+        _pipStallTicks = 1;
+        DiagProbe.event('pip-stall-tick', <String, Object?>{
+          'index': _index,
+          'posMs': pos,
+          'ticks': _pipStallTicks,
+          'recoveries': _pipStallRecoveries,
+        });
+        return;
+      }
+      final stuckMs = nowMs - _pipStallStuckSinceMs;
       _pipStallTicks += 1;
       DiagProbe.event('pip-stall-tick', <String, Object?>{
         'index': _index,
         'posMs': pos,
+        'stuckMs': stuckMs,
         'ticks': _pipStallTicks,
         'recoveries': _pipStallRecoveries,
       });
-      if (_pipStallTicks < 4) return;
+      if (stuckMs < _pipStallStuckMs) return;
+      // 真卡住：重置计时，进入恢复。
       _pipStallTicks = 0;
-      if (_pipStallRecoveries >= 2) {
+      _pipStallStuckSinceMs = 0;
+      _pipStallLastPosMs = pos;
+      if (_pipStallRecoveries >= _pipStallMaxRecoveries) {
+        // giveup 兜底：不再无限空转，也不把画面留在冻结状态——
+        // 直接换下一条（等价于用户手动选下一条），并把计数清零给下一次机会。
         DiagProbe.event('pip-stall-giveup', <String, Object?>{
           'index': _index,
           'posMs': pos,
+          'recoveries': _pipStallRecoveries,
+          'action': 'skip-next',
         });
+        _pipStallRecoveries = 0;
+        unawaited(_skipToNext('pip-stall-giveup'));
         return;
       }
       _pipStallRecoveries += 1;
@@ -3684,7 +3751,6 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'attempt': _pipStallRecoveries,
         'posMs': pos,
       });
-      _pipStallLastPosMs = pos;
       unawaited(_recoverPipStall(_pipStallRecoveries));
     });
   }
