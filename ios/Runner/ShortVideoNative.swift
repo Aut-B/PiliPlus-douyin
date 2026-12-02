@@ -1701,11 +1701,16 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
         // _CFStringCheckAndGetCharacterAtIndex 就是它）。关键 play url 在
         // video.currentSrc / universal data / router data（都排在 html 之前、完整保留），
         // 这里只带回前 8 万字符做兜底。
-        if (html) { out.push(html.substring(0, 80000)); }
+        // 179: HTML 兜底从 8 万降到 2 万。play url 一定在
+        // video.currentSrc / universal data / router data 里（都排在 html 前面且完整保留），
+        // 8 万字符的 HTML 几乎从没被用到，却让每次解析多搬 6 万字符跨进程。
+        if (html) { out.push(html.substring(0, 20000)); }
       } catch (e) {}
       // 兜底把总回传截到 20 万字符，确保跨进程回主线程的量有界。
       var joined = out.join('\\n');
-      return joined.length > 200000 ? joined.substring(0, 200000) : joined;
+      // 179: 总回传上限 20 万 -> 6 万。跨进程 NSString 桥接本身就在主线程上，
+      // 越小越不容易出现 1.3s 级的 main-stall（diag 165626 实锤 phase=play-parse 1305ms）。
+      return joined.length > 60000 ? joined.substring(0, 60000) : joined;
     })()
     """
     web.evaluateJavaScript(js) { [self] value, _ in

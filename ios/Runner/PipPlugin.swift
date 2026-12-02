@@ -1,4 +1,5 @@
 import AVKit
+import Accelerate
 import CoreImage
 import Darwin
 import Flutter
@@ -1262,7 +1263,28 @@ private final class PipSession: NSObject {
       let sourceFormat = CVPixelBufferGetPixelFormatType(source)
       self.recordSourceFingerprint(source, active: active)
       let pixelBuffer: CVPixelBuffer?
-      if Self.isDisplayableFormat(sourceFormat),
+      // 179: 轻量模式(PiP 小窗)下绝不原尺寸直拷。
+      // 旧实现 BGRA 走 copyDirect 原尺寸 memcpy 1920x1080x4≈8MB/帧，
+      // 6S 上单帧 100~414ms（diag 实锤 copy-slow），和微读抢 CPU 时更狠。
+      // 小窗只需要窗口像素，先降采样再拷，拷贝量按窗口尺寸掉一个数量级。
+      let liteDownscale = self.pipLiteMode
+        && Self.isDisplayableFormat(sourceFormat)
+        && Self.needsDownscale(
+          width: CVPixelBufferGetWidth(source),
+          height: CVPixelBufferGetHeight(source),
+          target: fallbackRenderSize
+        )
+      if liteDownscale,
+        let scaled = self.downscaleCopy(
+          source,
+          target: fallbackRenderSize,
+          stage: &stage
+        )
+      {
+        // 179: 小窗只要窗口像素，先降采样再交给显示层，不再整帧 1080p 拷。
+        pixelBuffer = scaled
+        direct = true
+      } else if Self.isDisplayableFormat(sourceFormat),
         let directCopy = self.copyDirect(source, stage: &stage, verbose: verbose)
       {
         pixelBuffer = directCopy
@@ -1528,6 +1550,111 @@ private final class PipSession: NSObject {
         ?? String(format: "0x%08X", format)
     }
     return String(format: "0x%08X", format)
+  }
+
+  /// 179: 判断轻量模式是否值得先降采样再拷。
+  /// 只有「源明显大于目标」时才做——小分辨率源照旧直拷，避免白白缩放。
+  private static func needsDownscale(
+    width: Int,
+    height: Int,
+    target: CGSize
+  ) -> Bool {
+    guard target.width >= 16, target.height >= 16 else { return false }
+    let srcMax = max(Double(width), Double(height))
+    let dstMax = max(Double(target.width), Double(target.height))
+    guard dstMax > 0 else { return false }
+    // 源比目标大 1.5 倍以上才值得缩放（否则直拷更省）。
+    return srcMax > dstMax * 1.5
+  }
+
+  /// 179: 把 BGRA 源帧缩放到小窗尺寸再交给显示层。
+  ///
+  /// 关键收益：拷贝量从 1920x1080x4(~8MB) 降到窗口像素(通常 <1MB)，
+  /// 6S 上单帧从 100~414ms 降到几毫秒。用 vImage 走 Accelerate，
+  /// 不落 CoreImage，避免每帧建 CIContext。失败返回 nil，由调用方回退原路径。
+  private func downscaleCopy(
+    _ source: CVPixelBuffer,
+    target: CGSize,
+    stage: inout String
+  ) -> CVPixelBuffer? {
+    let started = CFAbsoluteTimeGetCurrent()
+    let srcW = CVPixelBufferGetWidth(source)
+    let srcH = CVPixelBufferGetHeight(source)
+    guard srcW > 0, srcH > 0 else { return nil }
+    guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess
+    else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
+    guard let srcBase = CVPixelBufferGetBaseAddress(source) else { return nil }
+    let srcStride = CVPixelBufferGetBytesPerRow(source)
+
+    let scale = min(
+      1.0,
+      min(Double(target.width) / Double(srcW), Double(target.height) / Double(srcH))
+    )
+    let dstW = max(1, Int((Double(srcW) * scale).rounded()))
+    let dstH = max(1, Int((Double(srcH) * scale).rounded()))
+    let dstSize = CGSize(width: CGFloat(dstW), height: CGFloat(dstH))
+
+    stage = "lite-pool"
+    if directPool == nil || directPoolSize != dstSize
+      || directPoolFormat != kCVPixelFormatType_32BGRA
+    {
+      directPool = nil
+      directPoolSize = dstSize
+      directPoolFormat = kCVPixelFormatType_32BGRA
+      let attributes: [CFString: Any] = [
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey: dstW,
+        kCVPixelBufferHeightKey: dstH,
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        kCVPixelBufferMetalCompatibilityKey: true,
+      ]
+      let status = CVPixelBufferPoolCreate(
+        nil, nil, attributes as CFDictionary, &directPool
+      )
+      if status != kCVReturnSuccess || directPool == nil {
+        directPool = nil
+        return nil
+      }
+    }
+    guard let pool = directPool else { return nil }
+    stage = "lite-copy"
+    var output: CVPixelBuffer?
+    guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output) == kCVReturnSuccess,
+      let out = output
+    else { return nil }
+    guard CVPixelBufferLockBaseAddress(out, []) == kCVReturnSuccess else {
+      return nil
+    }
+    defer { CVPixelBufferUnlockBaseAddress(out, []) }
+    guard let dstBase = CVPixelBufferGetBaseAddress(out) else { return nil }
+    let dstStride = CVPixelBufferGetBytesPerRow(out)
+
+    var srcBuf = vImage_Buffer(
+      data: srcBase, height: vImagePixelCount(srcH),
+      width: vImagePixelCount(srcW), rowBytes: srcStride
+    )
+    var dstBuf = vImage_Buffer(
+      data: dstBase, height: vImagePixelCount(dstH),
+      width: vImagePixelCount(dstW), rowBytes: dstStride
+    )
+    let err = vImageScale_ARGB8888(
+      &srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags)
+    )
+    let totalMs = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+    if err != kvImageNoError {
+      PipTrace.log("lite-copy: vImageScale failed err=\(err)")
+      return nil
+    }
+    if totalMs > 30 {
+      PipTrace.log(
+        "copy-slow: stage=lite-downscale ms=\(totalMs) src=\(srcW)x\(srcH) "
+          + "out=\(dstW)x\(dstH) lite=1"
+      )
+    }
+    recordOutputFingerprint(out, verbose: false)
+    stage = "done"
+    return out
   }
 
   /// Copies the source frame into a pooled buffer of the same pixel format,
