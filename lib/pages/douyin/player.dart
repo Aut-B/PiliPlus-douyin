@@ -18,6 +18,7 @@ import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
 import 'package:PiliPlus/plugin/pl_player/widgets/common_btn.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
@@ -624,6 +625,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     // 之后同步读 ShortVideoPerf.lowMemory，不在看门狗路径上 await。
     unawaited(ShortVideoPerf.ensureProbed());
     _scheduleChromeHide();
+    _syncSystemChrome();
     unawaited(_primeBrightness());
     unawaited(_primeVolume());
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -670,6 +672,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(showSystemBar() ?? Future<void>.value());
     _stopPipTicker();
     _pipFrameWatch?.cancel();
     _pipFrameWatch = null;
@@ -719,6 +722,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     if (_leaving && !alreadyLeft) return;
     _leaving = true;
     _disposed = true;
+    // 180: 退出播放页必须把系统状态栏还回去，否则会带到其它页面。
+    unawaited(showSystemBar() ?? Future<void>.value());
     _pipFrameWatch?.cancel();
     _pipFrameWatch = null;
     _cancelThroughputWatchdog();
@@ -3256,6 +3261,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       });
       _pipActionSig = null;
       if (restoreChrome) _scheduleChromeHide();
+      _syncSystemChrome();
       // 退回全屏：有界健康校验，白帧/冻结则自动重建表面恢复。
       _armAndroidPipReturnCheck();
     }
@@ -4093,6 +4099,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         unawaited(_resumeIfShouldBePlaying('foreground-resume'));
       }
       _bgWasPlaying = false;
+      _syncSystemChrome();
       DiagProbe.event('bg-return', <String, Object?>{
         'textureId': textureId,
         'previousTextureId': _bgTextureId,
@@ -5409,7 +5416,23 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   void _toggleChrome() {
     if (_isPipLayout) return;
     setState(() => _chromeVisible = !_chromeVisible);
+    _syncSystemChrome();
     _scheduleChromeHide();
+  }
+
+  /// 180: 全屏沉浸时隐藏 iOS 系统状态栏（截图里全屏还露着 22:33/信号/电量）。
+  /// 抖音页没有独立的 fullscreen 标志，它的「全屏」就是控件收起（_chromeVisible=false）；
+  /// 这里把系统状态栏跟这个状态绑定：收起控件=隐藏状态栏，唤出控件=恢复。
+  /// 复用 B 站播放页现成的 hideSystemBar/showSystemBar（内部有去重，不会重复下发）。
+  /// PiP 小窗不碰：那是原生窗口，系统自己管状态栏。
+  void _syncSystemChrome() {
+    if (_disposed || _leaving) return;
+    if (_isPipLayout) return;
+    if (_chromeVisible) {
+      unawaited(showSystemBar() ?? Future<void>.value());
+    } else {
+      unawaited(hideSystemBar() ?? Future<void>.value());
+    }
   }
 
   /// 控件显示后 4 秒自动收起。用户又点一下可以立刻再收。
@@ -5420,6 +5443,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _chromeTimer = Timer(const Duration(seconds: 4), () {
       if (!mounted || !_chromeVisible) return;
       setState(() => _chromeVisible = false);
+      _syncSystemChrome();
     });
   }
 
