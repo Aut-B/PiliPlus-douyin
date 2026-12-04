@@ -330,6 +330,12 @@ private final class PipSession: NSObject {
   private static let holdTimeout: TimeInterval = 8
   /// Retry cadence for a hold that still has no frame after a timeout.
   private static let holdRetryInterval: TimeInterval = 4
+  /// 182: lite 模式出帧间隔（~10fps）。
+  ///
+  /// 依据 build179 diag：单帧 copy 36~117ms + enqueue 129~303ms，
+  /// 全速灌帧必然堆积。限到 10fps 后每帧预算 100ms 仍然紧张，
+  /// 但队列不再持续满载，enqueue 的阻塞时间会明显回落。
+  private static let liteFrameInterval: TimeInterval = 0.09
   /// Bounded retries before the terminal stalled state is logged.
   private static let maxHoldRetries = 4
 
@@ -396,6 +402,8 @@ private final class PipSession: NSObject {
   private var speed = 1.0
   /// Latest playback position pushed by Dart, in milliseconds.
   private var positionMs: Int64 = 0
+  /// 182: 上次真正写入 timebase 的速率，用于判断是否需要重锚定。
+  private var lastTimebaseRate: Double = -1
   private var duration = CMTime.zero
   private var pendingStart = false
   /// `startPictureInPicture()` 已调用、但还没收到 DidStart/DidStop 的过渡期。
@@ -410,6 +418,14 @@ private final class PipSession: NSObject {
   private var frameInFlight = false
   private var lastFrameTime: CFTimeInterval = 0
   private var frameInFlightSince: CFTimeInterval = 0
+  /// 182: lite（PiP 小窗）模式下的最小出帧间隔。
+  ///
+  /// 实测 AVSampleBufferDisplayLayer 在 6S 上处理一帧要 130~300ms，
+  /// 按 30fps 全量灌进去只会把队列塞满、每帧 enqueue 阻塞几百 ms。
+  /// 主动限到 ~10fps：拷贝与入队工作量降到 1/3，画面反而更连续。
+  private var lastProcessedFrameTime: CFTimeInterval = 0
+  /// 182: 因限帧主动跳过的帧数（诊断用）。
+  private var pacedSkipCount = 0
   private var frameGeneration = 0
   private var textureCallbackCount = 0
   private var frameInFlightDropCount = 0
@@ -651,19 +667,30 @@ private final class PipSession: NSObject {
         + "duration=\(durationMs.map { String($0) } ?? "nil")ms"
     )
     if let position {
-      positionMs = position
       let rate = isPlaying && !buffering ? speed : 0
-      let status = CMTimebaseSetRateAndAnchorTime(
-        timebase,
-        rate: rate,
-        anchorTime: CMTime(value: position, timescale: 1000),
-        immediateSourceTime: CMClockGetTime(CMClockGetHostTimeClock())
-      )
-      let timebaseTime = CMTimebaseGetTime(timebase)
-      PipTrace.log(
-        "timebase: rate=\(rate) time=\(timebaseTime.seconds) status=\(status) "
-          + "anchor=\(position)ms"
-      )
+      // 182: 位置和速率都没变时不要再重锚定。
+      //
+      // diag 里 `update: position=1333ms` 在 2 秒内连发三次，每次都
+      // CMTimebaseSetRateAndAnchorTime：时间轴被反复拉回同一时刻，
+      // 而 displayLayer 已经按前一锚点排了帧，结果就是层持续
+      // 「等一个到不了的时间点」，enqueue 越排越堵（实测 303ms）。
+      // 只在真正变化（seek / 暂停 / 变速）时才重锚。
+      let changed = position != positionMs || rate != lastTimebaseRate
+      positionMs = position
+      if changed {
+        lastTimebaseRate = rate
+        let status = CMTimebaseSetRateAndAnchorTime(
+          timebase,
+          rate: rate,
+          anchorTime: CMTime(value: position, timescale: 1000),
+          immediateSourceTime: CMClockGetTime(CMClockGetHostTimeClock())
+        )
+        let timebaseTime = CMTimebaseGetTime(timebase)
+        PipTrace.log(
+          "timebase: rate=\(rate) time=\(timebaseTime.seconds) status=\(status) "
+            + "anchor=\(position)ms"
+        )
+      }
     }
     controller.invalidatePlaybackState()
   }
@@ -1057,7 +1084,7 @@ private final class PipSession: NSObject {
         + "shown=\(shownFrameCount) droppedOld=\(droppedOldFrameCount) "
         + "direct=\(directFrameCount) render=\(renderFrameCount) "
         + "copyAttempts=\(copyAttemptCount) copyNil=\(copyNilCount) "
-        + "replayed=\(replayedFrameCount) "
+        + "replayed=\(replayedFrameCount) pacedSkip=\(pacedSkipCount) "
         + "idleMs=\(Int(Self.idleFrameInterval * 1000))"
     )
     // 同步在 frameQueue 上取快照：tearDown() 随后会把 session 置空，
@@ -1197,13 +1224,24 @@ private final class PipSession: NSObject {
       pendingFrameRequested = true
       return
     }
-    copyAttemptCount += 1
-    guard let source = texture.copyPixelBuffer()?.takeRetainedValue() else {
-      copyNilCount += 1
-      PipTrace.log("frameAvailable: copyPixelBuffer returned nil for id=\(textureId)")
-      return
+    // 182: lite 模式主动限帧。放在 copyAttemptCount 之前，
+    // 跳过的帧不付拷贝/入队成本（这两项合计 170~420ms/帧）。
+    // 非 lite（前台全屏/正常 PiP 源）不限，保持原行为。
+    // pipLiteMode 只在 frameQueue 读写，这里在主线程，必须用 requested 镜像。
+    if pipLiteModeRequested, !force {
+      let elapsed = now - lastProcessedFrameTime
+      if lastProcessedFrameTime > 0, elapsed < Self.liteFrameInterval {
+        pacedSkipCount += 1
+        return
+      }
     }
-    process(source)
+    lastProcessedFrameTime = now
+    copyAttemptCount += 1
+    // 181: copyPixelBuffer 本身在 6S 上单帧实测可达 117ms（见上方 141 注释），
+    // 之前它就在主线程上同步跑，直接造成 main-stack 里的
+    // semaphore_timedwait_trap / __psynch_cvwait 长阻塞。
+    // 现在取帧搬进 frameQueue，主线程只跑状态机。
+    process(texture)
   }
 
   /// 只有「还没进 PiP 的预热阶段」才限速。
@@ -1224,9 +1262,13 @@ private final class PipSession: NSObject {
   }
 
   /// Runs one frame on `frameQueue`. Must be called on the main thread.
-  private func process(_ source: CVPixelBuffer) {
-    PipTrace.setPhase("pip-copy")
-    defer { PipTrace.setPhase("idle") }
+  ///
+  /// 181: 入参从「已取好的 CVPixelBuffer」改成「FlutterTexture」，
+  /// 取帧（copyPixelBuffer，6S 上可达 117ms）移进 frameQueue 执行，
+  /// 主线程只负责状态机与计数，不再被纹理取帧卡住。
+  private func process(_ texture: FlutterTexture) {
+    // 181: phase 标在后台队列内部设置/清除——取帧已搬到 frameQueue，
+    // 若还留在主线程，函数一返回就写成 idle，main-stall 归因就失准了。
     frameInFlight = true
     frameInFlightSince = CACurrentMediaTime()
     frameGeneration &+= 1
@@ -1255,6 +1297,22 @@ private final class PipSession: NSObject {
     let active = isActive
     frameQueue.async { [weak self] in
       guard let self else { return }
+      PipTrace.setPhase("pip-copy")
+      defer { PipTrace.setPhase("idle") }
+      // 181: 取帧在后台队列做。失败要把 frameInFlight 放回主线程清掉，
+      // 否则看门狗会等满 1s 才恢复，期间丢帧。
+      guard let source = texture.copyPixelBuffer()?.takeRetainedValue() else {
+        DispatchQueue.main.async {
+          guard self.frameGeneration == generation else { return }
+          self.copyNilCount += 1
+          self.frameInFlight = false
+          PipTrace.log(
+            "frameAvailable: copyPixelBuffer returned nil for id=\(self.textureId)"
+          )
+          self.startPendingFrame()
+        }
+        return
+      }
       var stage = "copy"
       var enqueued = false
       var direct = false
@@ -1371,11 +1429,8 @@ private final class PipSession: NSObject {
       return
     }
     copyAttemptCount += 1
-    guard let source = texture.copyPixelBuffer()?.takeRetainedValue() else {
-      copyNilCount += 1
-      return
-    }
-    process(source)
+    // 181: 同上，取帧不再压主线程。
+    process(texture)
   }
 
   private func copy(

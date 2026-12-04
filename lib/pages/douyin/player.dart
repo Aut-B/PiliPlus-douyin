@@ -613,6 +613,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     // 登记，之后再改来源，才不会把上一条/别的页面留下的纹理错标成 douyin。
     _player.textureSource = 'douyin';
     IOSPipHelper.onAutoEnter = _pipAutoEnterHandler;
+    IOSPipHelper.onPipStopped = _onPipStopped;
     if (Platform.isAndroid) {
       PiliAndroidHelper.setPictureInPictureModeListener(
         _onAndroidPipModeChanged,
@@ -732,6 +733,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _disarmPipAutoEnter('shutdown');
     if (identical(IOSPipHelper.onAutoEnter, _pipAutoEnterHandler)) {
       IOSPipHelper.onAutoEnter = null;
+    }
+    if (identical(IOSPipHelper.onPipStopped, _onPipStopped)) {
+      IOSPipHelper.onPipStopped = null;
     }
     if (Platform.isAndroid) {
       PiliAndroidHelper.clearPictureInPictureModeListener(
@@ -2842,6 +2846,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 首帧不再等一次完整的 cookie + 解析往返。
   void _prefetchNext() {
     if (_disposed || _leaving) return;
+    // 181: PiP 期间不要预取下一条。
+    //
+    // build179 diag（TG + PiP 同开）：main-stall phase=play-parse delayMs=765，
+    // 正是 _resolveMediaUncached 的网页解析。PiP 小窗只要 10fps，解析却要
+    // 抢主线程 + WebView，6S 上直接把 PiP 拖到 0.5~7fps，还会和 Telegram
+    // 争内存。回到前台/退出 PiP 时再补预取即可。
+    if (Platform.isIOS && (IOSPipHelper.isActive || _appInBackground)) return;
     final key = _prefetchTargetKey();
     if (key.isEmpty || key == _prefetchKey) return;
     final index = _queue.indexWhere((e) => e.key == key);
@@ -3262,6 +3273,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _pipActionSig = null;
       if (restoreChrome) _scheduleChromeHide();
       _syncSystemChrome();
+      // 181: 退出 PiP 立刻补预取下一条，切条不再等解析。
+      _prefetchNext();
       // 退回全屏：有界健康校验，白帧/冻结则自动重建表面恢复。
       _armAndroidPipReturnCheck();
     }
@@ -4100,6 +4113,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       }
       _bgWasPlaying = false;
       _syncSystemChrome();
+      // 181: PiP/后台期间跳过的预取在这里补上。
+      _prefetchNext();
       DiagProbe.event('bg-return', <String, Object?>{
         'textureId': textureId,
         'previousTextureId': _bgTextureId,
@@ -4132,6 +4147,32 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 停住时执行；play() 后读 mpv 的 pause 属性校验，仍停再补一次，避免又出现
   /// 「画面停住但按钮显示在播」的状态错位。用户主动暂停时不会走到这里
   /// （[_bgWasPlaying] 只有在进后台那刻正在播时才为真）。
+  /// 181: PiP 结束后的收尾。
+  ///
+  /// build179 diag（TG 前台 + PiP 同开）实锤：结尾是
+  /// DID stop ... restoring=true stopRequested=true——不是崩溃，
+  /// 是 PiP 会话被系统收回（6S 内存吃紧时最常见）。当时页面完全没反应，
+  /// 用户重进还得手动点播放，还会因为 PiP 期间跳过的预取没补上而变卡。
+  ///
+  /// 这里做两件事：①把预取补回来（PiP 期间主动跳过了解析）②
+  /// 如果本来在播、现在停了，就自动续播，不需要用户手动点。
+  void _onPipStopped(bool closedByUser) {
+    if (_disposed || _leaving) return;
+    DiagProbe.event('pip-stopped', <String, Object?>{
+      'closedByUser': closedByUser,
+      'index': _index,
+      'key': _current.key,
+      'positionMs': _player.positionInMilliseconds,
+      'isPlaying': _player.playerStatus.isPlaying,
+      'appPaused': _appPaused,
+    });
+    _syncFrameConsumer('pip-stopped');
+    // PiP 期间跳过的预取，这里补回来，否则切下一条又要等解析。
+    _prefetchNext();
+    if (closedByUser) return;
+    unawaited(_resumeIfShouldBePlaying('pip-stopped'));
+  }
+
   Future<void> _resumeIfShouldBePlaying(String reason) async {
     if (_disposed || _leaving || !mounted) return;
     if (IOSPipHelper.isActive || _opening || _recovering) return;

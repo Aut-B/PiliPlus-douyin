@@ -14,6 +14,8 @@ abstract final class IOSPipHelper {
 
   /// Whether the PiP window is shown or about to be shown.
   static bool isActive = false;
+  /// 181: PiP 结束（含被系统收回）时回调，参数表示是否由用户从小窗关闭。
+  static void Function(bool closedByUser)? onPipStopped;
 
   static bool _autoEnter = false;
 
@@ -52,6 +54,16 @@ abstract final class IOSPipHelper {
               when !ctr.continuePlayInBackground.value) {
             PlPlayerController.pauseIfExists();
           }
+        }
+        // 181: PiP 被系统收回（非用户主动关闭）时通知页面。
+        //
+        // build179 diag（TG 前台 + PiP 同开）：结尾是
+        // DID stop ... restoring=true stopRequested=true，说明 PiP 会话
+        // 是被系统停掉而非崩溃——进程活着、summary 也正常导出。
+        // 但当时页面没有任何反应，用户重进还得手动点播放。
+        // 这里把「PiP 掉了」这个事实交给页面，由它决定是否续播。
+        if (wasActive && !isActive) {
+          onPipStopped?.call(args['closed'] == true);
         }
       case 'setPlaying':
         unawaited(_setPlaying(call.arguments as bool));
