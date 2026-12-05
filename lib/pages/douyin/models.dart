@@ -85,6 +85,17 @@ enum ShortVideoPlatform {
       ? 'https://www.douyin.com/'
       : 'https://www.tiktok.com/';
 
+  /// 确定能渲染出登录表单的地址。
+  ///
+  /// 抖音的 `sso.douyin.com` 只是落地页，卸载重装后 data store 是空的，
+  /// 6S 上经常是一张白纸；passport 授权地址不依赖首页前端，加载完就有
+  /// 二维码/手机号表单。原生侧也用同一个地址，两边保持一致。
+  String get loginFallbackUrl => id == 'douyin'
+      ? 'https://sso.douyin.com/passport/web/login/?aid=6383'
+            '&account_sdk_source=web&sdk_version=2.2.4'
+            '&redirect_uri=https%3A%2F%2Fwww.douyin.com%2F'
+      : 'https://www.tiktok.com/login';
+
   String shareUrl(String videoId) => id == 'douyin'
       ? 'https://www.douyin.com/video/$videoId'
       : 'https://www.tiktok.com/@i/video/$videoId';

@@ -139,6 +139,37 @@ abstract final class ShortVideoRepo {
     } catch (_) {}
   }
 
+  // MARK: - 自动缓存开关
+  //
+  // 之前是写死的：同步完、抓取完、加链接完、撤销删除完，甚至**清空缓存之后**
+  // 都会立刻调 `ShortVideoAutoCache.schedule()` 把收藏和播放列表整份下回来。
+  // 用户 16G 的 6S 上表现就是「我明明清了缓存，过一会儿又满了」。
+  //
+  // 现在改成显式开关，默认关：清缓存就是清干净，不会再自动回填；需要离线
+  // 可播时由用户手动勾选条目缓存，或在设置里打开这个开关。
+
+  static const String _autoCacheKey = 'shortVideoAutoCache';
+
+  static bool loadAutoCache() {
+    try {
+      final Object? raw = GStorage.localCache.get(
+        _autoCacheKey,
+        defaultValue: false,
+      );
+      if (raw is bool) return raw;
+      if (raw is String) return raw == 'true';
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static void saveAutoCache(bool value) {
+    try {
+      GStorage.localCache.put(_autoCacheKey, value);
+    } catch (_) {}
+  }
+
   /// 按平台分桶写回，返回每个平台实际落库的条数。
   static Map<String, int> saveAll(List<ShortVideo> all) {
     final written = <String, int>{};

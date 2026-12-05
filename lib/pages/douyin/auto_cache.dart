@@ -18,6 +18,28 @@ abstract final class ShortVideoAutoCache {
   static bool _pending = false;
   static Timer? _retryTimer;
 
+  /// 上次读取开关的时间，避免每次 schedule 都读一遍 GStorage。
+  static bool? _enabledCache;
+
+  /// 自动缓存是否开启。默认关：6S 只有 16G，清完缓存必须真的清干净。
+  static bool get enabled {
+    final cached = _enabledCache;
+    if (cached != null) return cached;
+    return _enabledCache = ShortVideoRepo.loadAutoCache();
+  }
+
+  static void setEnabled(bool value) {
+    _enabledCache = value;
+    ShortVideoRepo.saveAutoCache(value);
+    if (!value) {
+      // 关掉时把在途的重试也一并停掉，否则 90s 后还会自己再跑一轮。
+      _retryTimer?.cancel();
+      _retryTimer = null;
+      _pending = false;
+      _attempts.clear();
+    }
+  }
+
   /// 每条失败次数：坏条目不能无限重试把电和流量耗光。
   static final Map<String, int> _attempts = {};
   static const int maxAttempts = 8;
@@ -55,6 +77,9 @@ abstract final class ShortVideoAutoCache {
       ShortVideoMediaCache.recentPlaybackKeys(2);
 
   /// 先更新保护名单再单独下载：下载成功后顺手清理不受保护的旧文件。
+  ///
+  /// 开关关闭时仍会刷新保护名单并压一次上限——这两步只做「淘汰」，
+  /// 不会把任何视频写回磁盘，清完缓存之后目录不会自己长回来。
   static void refreshProtection() {
     final videos = collectVideos();
     ShortVideoMediaCache.protect(
@@ -66,6 +91,8 @@ abstract final class ShortVideoAutoCache {
   }
 
   static void schedule() {
+    // 关掉时连保护名单都不刷：只做「删除」，不做「补回」。
+    if (!enabled) return;
     if (_running) {
       _pending = true;
       return;

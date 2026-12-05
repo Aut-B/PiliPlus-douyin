@@ -6,6 +6,7 @@ import 'package:PiliPlus/pages/douyin/auto_cache.dart';
 import 'package:PiliPlus/pages/douyin/cache.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
+import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/player_bridge.dart';
 import 'package:PiliPlus/pages/douyin/playlist.dart';
 import 'package:PiliPlus/pages/douyin/queue.dart';
@@ -454,8 +455,17 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     _openingWeb = true;
     _installWebHandlers();
     try {
+      // 6S（2GB）上桌面版首页本身渲染不动，用户常常只看到白屏、找不到
+      // 登录入口。这类机型直接把登录页放在第一屏；其它机型仍进首页，
+      // 需要登录时点右上角。
+      await ShortVideoPerf.ensureProbed();
+      final loginFirst = ShortVideoPerf.lowMemory;
       // 把本地已有条数带下去：抓够这么多就不再无限滚动翻旧数据。
-      await ShortVideoWeb.open(platform, knownCount: _videos.length);
+      await ShortVideoWeb.open(
+        platform,
+        knownCount: _videos.length,
+        loginFirst: loginFirst,
+      );
     } catch (e) {
       if (mounted) setState(() => _status = '打开网页失败：$e');
       SmartDialog.showToast('打开网页失败: $e');
@@ -981,29 +991,41 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   }
 
   /// 清空短视频缓存目录。
+  ///
+  /// 清完就是清完：以前这里会紧接着 `ShortVideoAutoCache.schedule()`，
+  /// 把收藏和播放列表整份重新下回来（提示语甚至写着「正在自动补回收藏」），
+  /// 用户在 16G 的 6S 上就是「删了又满」。现在只在自动缓存开关打开时才补，
+  /// 默认关，且提示语按实际释放的字节数说真话。
   Future<void> _clearCache() async {
     final confirmed = await showConfirmDialog(
       context: context,
       title: const Text('清空本地缓存？'),
       content: Text(
         '会删掉已经下到本机的 ${_fmtBytes(_cacheBytes)} 视频文件。'
-        '收藏列表和 WebDAV 上的记录不受影响，收藏与播放列表里的视频会自动补回。'
-        '封面只存缩略图地址，不占视频空间。',
+        '收藏列表和 WebDAV 上的记录不受影响，封面只存缩略图地址、不占视频空间。'
+        '清完不会自动重新下载；需要离线看时再手动勾选条目缓存。',
       ),
     );
     if (!confirmed || !mounted) return;
-    await ShortVideoMediaCache.clear();
+    final freed = await ShortVideoMediaCache.clear();
     // 封面本身只存缩略图地址，但滚动时解码出来的位图还在全局图片缓存里。
     PaintingBinding.instance.imageCache.clear();
     if (mounted) {
       setState(() {
         _cachedKeys.clear();
         _cacheProgress.clear();
+        _cacheProgressAt.clear();
       });
     }
     await _refreshCacheSize();
-    ShortVideoAutoCache.schedule();
-    if (mounted) SmartDialog.showToast('缓存已清空，正在自动补回收藏');
+    // 只有用户自己打开了自动缓存，才允许补回；默认关，清完就真的空着。
+    if (ShortVideoAutoCache.enabled) ShortVideoAutoCache.schedule();
+    if (!mounted) return;
+    SmartDialog.showToast(
+      freed > 0
+          ? '已清空 ${_fmtBytes(freed)}，不会再自动下载'
+          : '缓存已经是空的',
+    );
   }
 
   /// 把选中的条目整条下到本地。
@@ -1642,6 +1664,54 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                       ),
                     ),
                   ),
+                // 自动缓存开关：默认关，关着的时候清完缓存不会再自己长回来。
+                // 放在清缓存旁边，用户一眼能看到「为什么会自动下载」。
+                Tooltip(
+                  message: ShortVideoAutoCache.enabled
+                      ? '自动缓存已开：收藏和播放列表会自动下到本机'
+                      : '自动缓存已关：只在你手动勾选时才下载',
+                  child: InkWell(
+                    onTap: () {
+                      final next = !ShortVideoAutoCache.enabled;
+                      ShortVideoAutoCache.setEnabled(next);
+                      setState(() {});
+                      SmartDialog.showToast(
+                        next
+                            ? '已开启自动缓存，收藏和播放列表会自动下载'
+                            : '已关闭自动缓存，清掉的缓存不会再自己回来',
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            ShortVideoAutoCache.enabled
+                                ? Icons.cloud_download_outlined
+                                : Icons.cloud_off_outlined,
+                            size: 14,
+                            color: ShortVideoAutoCache.enabled
+                                ? scheme.primary
+                                : scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 2),
+                          Text(
+                            ShortVideoAutoCache.enabled ? '自动缓存' : '不自动缓存',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: ShortVideoAutoCache.enabled
+                                  ? scheme.primary
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ],
             ),
           ],

@@ -295,19 +295,44 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
     );
   }
   final stable = await _probeStable(video, platform, cookie);
-  if (stable == null) return null;
-  ShortVideoPlayStats.noteNetwork(
-    video.key,
-    tiktok: platform == ShortVideoPlatform.tiktok,
-  );
-  return QueueMedia(
-    url: stable,
-    userAgent: platform == ShortVideoPlatform.tiktok
-        ? tiktokAppUserAgent
-        : platform.userAgent,
-    referer: platform.referer,
-    cookie: cookie,
-  );
+  if (stable != null) {
+    ShortVideoPlayStats.noteNetwork(
+      video.key,
+      tiktok: platform == ShortVideoPlatform.tiktok,
+    );
+    return QueueMedia(
+      url: stable,
+      userAgent: platform == ShortVideoPlatform.tiktok
+          ? tiktokAppUserAgent
+          : platform.userAgent,
+      referer: platform.referer,
+      cookie: cookie,
+    );
+  }
+  // 最后一道：抖音条目在 15PM 解析完同步到 6S，签名直链早就过期，
+  // `iesdouyin` 那条老接口也不一定还给。这时候回视频页重新解析一条
+  // —— 以前只给 TikTok 做这一步，抖音同步过来的条目就只剩「必须先缓存」
+  // 一条路。解析出来直接流式播，不落盘；真解析不出来才需要缓存。
+  if (video.videoId.isNotEmpty) {
+    final resolved = await ShortVideoWeb.resolvePlayUrl(
+      platformId: platform.id,
+      videoId: video.videoId,
+      userAgent: platform.userAgent,
+    );
+    if (resolved != null && resolved.url.isNotEmpty) {
+      ShortVideoPlayStats.noteNetwork(
+        video.key,
+        tiktok: platform == ShortVideoPlatform.tiktok,
+      );
+      return QueueMedia(
+        url: resolved.url,
+        userAgent: platform.userAgent,
+        referer: platform.referer,
+        cookie: cookie,
+      );
+    }
+  }
+  return null;
 }
 
 /// 老播放接口，多个域名各试一次（TikTok 单域名经常整片 403）。

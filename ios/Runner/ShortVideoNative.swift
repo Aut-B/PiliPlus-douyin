@@ -297,18 +297,39 @@ final class ShortVideoWebViewController: UIViewController {
   private var hookScript: String { args["hookScript"] as? String ?? "" }
   private var driverScript: String { args["driverScript"] as? String ?? "" }
   /// 确定能拉起登录 UI 的地址：抖音的浮层只有 www.douyin.com 前端会拉起，
-  /// TikTok 则直接用自己的 /login 页。Dart 侧可以显式传，没传就按站点推断。
+  /// TikTok 则直接用自己的 /login 页。
+  ///
+  /// 抖音这里还有一层：`sso.douyin.com` 只是一个登录**落地页**，卸载重装后
+  /// WKWebView 的 data store 是空的，落地页经常是一张白纸（6S 上尤其明显，
+  /// 桌面版首页光渲染就要几百 MB）。真正带二维码/手机号表单的是 passport
+  /// 授权地址，所以兜底直接给这个——它不依赖首页前端，加载完就能看到登录表单。
   private var loginFallbackURL: String {
     if let explicit = args["loginFallbackUrl"] as? String, !explicit.isEmpty {
       return explicit
     }
     if loginURL.contains("douyin") {
-      if homeURL.contains("douyin.com") { return homeURL }
-      return "https://www.douyin.com/"
+      return ShortVideoWebViewController.douyinPassportLoginURL
     }
     if loginURL.contains("tiktok") { return "https://www.tiktok.com/login" }
     return homeURL
   }
+
+  /// 抖音 passport 登录地址：带完整回调参数，页面自身会渲染登录表单。
+  ///
+  /// `redirect_uri` 指回首页即可，登录成功后 cookie 是写在 `.douyin.com`
+  /// 域的，Dart 侧读 cookie 就能判定登录态，不依赖这个跳转真的完成。
+  static let douyinPassportLoginURL =
+    "https://sso.douyin.com/passport/web/login/?aid=6383"
+    + "&account_sdk_source=web&sdk_version=2.2.4"
+    + "&redirect_uri=https%3A%2F%2Fwww.douyin.com%2F"
+
+  /// 6S 这类 2GB 机型：桌面版 douyin.com 首页渲染太重，登录入口常常出不来。
+  ///
+  /// 判据用物理内存，和 Dart 侧 `ShortVideoPerf` 保持一致（≤2.6GB 算低内存）。
+  private var isLowMemoryDevice: Bool {
+    ProcessInfo.processInfo.physicalMemory <= 2_600_000_000
+  }
+
   private var cookieDomainNeedle: String {
     if let explicit = args["cookieDomain"] as? String, !explicit.isEmpty {
       return explicit
@@ -437,7 +458,17 @@ final class ShortVideoWebViewController: UIViewController {
     ])
 
     webView = web
-    load(homeURL)
+    // loginFirst：Dart 侧判定是低内存机型（6S）时直接落在登录页。
+    // 这类机器上首页要几百 MB 才渲染出来，用户往往只看到白屏，
+    // 连右上角的登录按钮都找不到。
+    let loginFirst = (args["loginFirst"] as? Bool) ?? false
+    if loginFirst {
+      loginFallbackLoaded = true
+      loginFallbackClicked = true
+      load(loginFallbackURL)
+    } else {
+      load(homeURL)
+    }
   }
 
   override func viewDidDisappear(_ animated: Bool) {
@@ -477,6 +508,18 @@ final class ShortVideoWebViewController: UIViewController {
     loginSucceeded = false
     loginFallbackLoaded = false
     loginFallbackClicked = false
+    // 6S（2GB）上桌面版首页本身就渲染不动，先点 JS 再等 1.5s 往往只等来
+    // 一张白纸。这类机型直接走 passport 登录页，一步到位；其它机型保持
+    // 「先点官方入口、拿不到再兜底」的原有顺序（能拿到浮层就不用跳页）。
+    if isLowMemoryDevice && loginURL.contains("douyin") {
+      loginFallbackLoaded = true
+      loginFallbackClicked = true
+      setStatus("正在打开登录页…")
+      watchLoginCompletion()
+      scheduleSlowLoginHint(generation: generation)
+      load(ShortVideoWebViewController.douyinPassportLoginURL)
+      return
+    }
     setStatus("正在打开登录…")
     let script = ShortVideoWebViewController.loginTriggerScript
     watchLoginCompletion()
@@ -598,11 +641,23 @@ final class ShortVideoWebViewController: UIViewController {
   """
 
   /// 登录成功：停掉轮询并刷新当前页，把会话 cookie 带进页面渲染。
+  ///
+  /// 落在 passport 登录页时不能只 `reload()`——那张页面登录完会变成「登录成功」
+  /// 之类的提示页，刷新它没有意义。这种情况要跳回首页，用户回来才能直接抓取。
   private func finishLoginSuccess() {
     guard !loginSucceeded else { return }
     loginSucceeded = true
     loginWatchGeneration += 1
     hintButton.isHidden = true
+    let current = (webView.url?.absoluteString ?? "").lowercased()
+    let onPassport = current.contains("passport") || current.contains("sso")
+    if onPassport {
+      setStatus("登录成功，正在回到首页…")
+      loginFallbackLoaded = false
+      loginFallbackClicked = false
+      load(homeURL)
+      return
+    }
     setStatus("登录成功，正在刷新页面…")
     webView.reload()
   }

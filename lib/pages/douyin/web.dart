@@ -57,22 +57,22 @@ abstract final class ShortVideoWeb {
     ShortVideoPlatform platform, {
     int knownCount = 0,
     bool autoStart = false,
+    bool loginFirst = false,
   }) async {
     _ensureHandler();
     await _channel.invokeMethod('open', {
-      'url': platform.homeUrl,
+      // loginFirst：6S 这类低内存机型上桌面版首页渲染不动，直接落到
+      // 能拉起登录表单的地址，别让用户先对着白屏找入口。
+      'url': loginFirst ? platform.loginFallbackUrl : platform.homeUrl,
       'favoritesUrl': platform.favoritesUrl,
       'loginUrl': platform.loginUrl,
-      // 1.5s 内没看到登录浮层时原生直接 load 这个地址：抖音只有首页前端
-      // 会拉起登录浮层，TikTok 用自己的 /login 页。
-      'loginFallbackUrl': platform.id == 'douyin'
-          ? platform.siteUrl
-          : 'https://www.tiktok.com/login',
+      'loginFallbackUrl': platform.loginFallbackUrl,
       'cookieDomain': platform.cookieDomainNeedle,
       'userAgent': platform.userAgent,
       'title': '${platform.album} · 登录与抓取',
       'hookScript': hookJs(platform),
       'driverScript': driverJs(platform, knownCount: knownCount),
+      'loginFirst': loginFirst,
     });
     // 直接同步入口：打开后立刻让原生切到收藏页并开始抓取。
     if (autoStart) await _channel.invokeMethod('start');

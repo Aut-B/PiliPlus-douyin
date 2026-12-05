@@ -115,6 +115,12 @@ abstract final class ShortVideoMediaCache {
       '$tmpDirPath${Platform.pathSeparator}short_video',
     );
     if (!await legacy.exists()) return;
+    // 只搬一次：搬完就把旧目录删掉。
+    //
+    // 以前搬完不删，而 clear() 只清 appSupport 目录。用户在 16G 的 6S 上点
+    // 「清缓存」，目录当场空了，下次启动 _migrateLegacyCache 又把 tmp 里那批
+    // 老文件原样复制回来——表现就是「缓存删了又自己回来」。旧目录只是历史
+    // 残留（真正的缓存目录早就迁到 appSupport），删掉不会有任何损失。
     await for (final entity in legacy.list()) {
       if (entity is! File) continue;
       if (entity.path.endsWith('.part')) continue;
@@ -127,6 +133,9 @@ abstract final class ShortVideoMediaCache {
         await entity.copy(destination.path);
       } catch (_) {}
     }
+    try {
+      await legacy.delete(recursive: true);
+    } catch (_) {}
   }
 
   /// 刷新受保护 key。
@@ -600,16 +609,45 @@ abstract final class ShortVideoMediaCache {
   }
 
   /// 清空整个短视频缓存目录。
-  static Future<void> clear() async {
+  ///
+  /// 连旧临时目录一起清：以前只清 appSupport，tmp 里那批历史文件会在下次
+  /// 启动时被迁移逻辑搬回来，用户看到的就是「清了又自己回来」。
+  /// 返回实际删掉的字节数，界面直接用它显示结果，不用再猜。
+  static Future<int> clear() async {
+    var freed = 0;
+    Future<int> wipe(Directory dir) async {
+      var bytes = 0;
+      try {
+        if (!await dir.exists()) return 0;
+        await for (final entity in dir.list()) {
+          try {
+            if (entity is File) {
+              try {
+                bytes += await entity.length();
+              } catch (_) {}
+            }
+            await entity.delete(recursive: true);
+          } catch (_) {}
+        }
+      } catch (_) {}
+      return bytes;
+    }
+
     try {
-      final dir = await _ensureDir();
-      if (!await dir.exists()) return;
-      await for (final entity in dir.list()) {
-        try {
-          await entity.delete(recursive: true);
-        } catch (_) {}
-      }
+      freed += await wipe(await _ensureDir());
     } catch (_) {}
+    try {
+      freed += await wipe(
+        Directory('$tmpDirPath${Platform.pathSeparator}short_video'),
+      );
+    } catch (_) {}
+    // 内存里的保护名单和播放历史一起清掉，否则下一次 prune 还按旧名单
+    // 认为「这些应该留着」，行为上会显得清不干净。
+    _protectedKeys = const <String>{};
+    _keepKeys = const <String>{};
+    _manualKeys = const <String>{};
+    _playbackKeys.clear();
+    return freed;
   }
 
   /// 缓存目录占用（字节），界面上给个数字。
