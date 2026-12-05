@@ -1216,6 +1216,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         _player.overrideMediaHeader(
           userAgent: media.userAgent.isEmpty ? null : media.userAgent,
           referer: media.referer.isEmpty ? null : media.referer,
+          // 抖音/TikTok 的 CDN 按网页会话校验：只给 UA+referer 会拿到 403
+          // 或空响应，表现就是「解析成功但一播就失败，必须先缓存」。
+          cookie: media.cookie.isEmpty ? null : media.cookie,
         );
       } else {
         _player.overrideMediaHeader();

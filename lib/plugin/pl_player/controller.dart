@@ -823,22 +823,37 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool _processing = false;
   bool get processing => _processing;
 
-  /// 覆盖 mpv 的 http UA / referer。
+  /// 覆盖 mpv 的 http UA / referer / cookie。
   ///
   /// 非 B 站来源（抖音、TikTok、本地文件）必须在 [setDataSource] 之前调用：
   /// 播放器只在建 controller 时下发一次 header，之后再改对已打开的流无效。
   /// 传 null 表示恢复上游默认（桌面 UA + B 站 referer）。
-  void overrideMediaHeader({String? userAgent, String? referer}) {
+  ///
+  /// [cookie] 不能省：抖音/TikTok 的 CDN 按网页会话校验，只给 UA+referer
+  /// 拿到的是 403 或空响应。以前这条链路只下发 UA/referer，于是「解析成功
+  /// 但一播就失败」，用户只能靠先下载到本地绕过去——这就是「必须缓存才能看」
+  /// 的真正原因。
+  void overrideMediaHeader({
+    String? userAgent,
+    String? referer,
+    String? cookie,
+  }) {
     mediaUserAgent = userAgent;
     mediaReferer = referer;
+    mediaCookie = cookie;
+    final headers = <String, String>{
+      if (cookie != null && cookie.isNotEmpty) 'Cookie': cookie,
+    };
     _videoPlayerController?.setMediaHeader(
       userAgent: userAgent ?? BrowserUa.pc,
       referer: referer ?? HttpString.baseUrl,
+      headers: headers.isEmpty ? null : headers,
     );
   }
 
   String? mediaUserAgent;
   String? mediaReferer;
+  String? mediaCookie;
 
   // offline
   //
@@ -1054,12 +1069,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // referer，写死成桌面 UA + B 站 referer 会导致「有声音没画面」（只拿到
     // 音频轨或低码率分片）甚至直接 403。调用方在开播前用
     // [overrideMediaHeader] 覆盖成这一条自己的来源。
+    //
+    // cookie 同样要下发：抖音/TikTok 的 CDN 会校验网页会话，只有 UA+referer
+    // 拿到的仍是 403。走 http-header-fields 而不是 mpv 的 cookie 属性，
+    // 这样和 UA/referer 一起在同一个时机生效。
+    final headerFields = <String, String>{
+      if (mediaCookie != null && mediaCookie!.isNotEmpty)
+        'Cookie': mediaCookie!,
+    };
     if (mediaUserAgent == null && mediaReferer == null) {
-      player.setMediaHeader(userAgent: BrowserUa.pc, referer: HttpString.baseUrl);
+      player.setMediaHeader(
+        userAgent: BrowserUa.pc,
+        referer: HttpString.baseUrl,
+        headers: headerFields.isEmpty ? null : headerFields,
+      );
     } else {
       player.setMediaHeader(
         userAgent: mediaUserAgent ?? BrowserUa.pc,
         referer: mediaReferer ?? HttpString.baseUrl,
+        headers: headerFields.isEmpty ? null : headerFields,
       );
     }
 
