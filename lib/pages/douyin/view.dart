@@ -990,24 +990,59 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     });
   }
 
-  /// 清空短视频缓存目录。
+  /// 清空本地缓存。
   ///
   /// 清完就是清完：以前这里会紧接着 `ShortVideoAutoCache.schedule()`，
   /// 把收藏和播放列表整份重新下回来（提示语甚至写着「正在自动补回收藏」），
   /// 用户在 16G 的 6S 上就是「删了又满」。现在只在自动缓存开关打开时才补，
   /// 默认关，且提示语按实际释放的字节数说真话。
+  ///
+  /// 两个平台可以分开清：抖音和 TikTok 的直链寿命差很多，混在一起清会把
+  /// 本来能播的那一边也删掉。给用户选，默认仍是「两个都清」。
   Future<void> _clearCache() async {
-    final confirmed = await showConfirmDialog(
+    final sizes = await ShortVideoMediaCache.sizeByPlatform();
+    final douyinBytes = sizes['douyin'] ?? 0;
+    final tiktokBytes = sizes['tiktok'] ?? 0;
+    final total = douyinBytes + tiktokBytes;
+    if (!mounted) return;
+    final choice = await showDialog<String>(
       context: context,
-      title: const Text('清空本地缓存？'),
-      content: Text(
-        '会删掉已经下到本机的 ${_fmtBytes(_cacheBytes)} 视频文件。'
-        '收藏列表和 WebDAV 上的记录不受影响，封面只存缩略图地址、不占视频空间。'
-        '清完不会自动重新下载；需要离线看时再手动勾选条目缓存。',
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('清空本地缓存？'),
+        content: Text(
+          '抖音 ${_fmtBytes(douyinBytes)} · TikTok ${_fmtBytes(tiktokBytes)}\n'
+          '收藏列表和 WebDAV 上的记录不受影响。'
+          '清完不会自动重新下载；需要离线看时再手动勾选条目缓存。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('取消'),
+          ),
+          if (douyinBytes > 0)
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, 'douyin'),
+              child: Text('只清抖音 ${_fmtBytes(douyinBytes)}'),
+            ),
+          if (tiktokBytes > 0)
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, 'tiktok'),
+              child: Text('只清 TikTok ${_fmtBytes(tiktokBytes)}'),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, 'all'),
+            child: Text('全部清空 ${_fmtBytes(total)}'),
+          ),
+        ],
       ),
     );
-    if (!confirmed || !mounted) return;
-    final freed = await ShortVideoMediaCache.clear();
+    if (choice == null || !mounted) return;
+    final int freed;
+    if (choice == 'all') {
+      freed = await ShortVideoMediaCache.clear();
+    } else {
+      freed = await ShortVideoMediaCache.clearPlatform(choice);
+    }
     // 封面本身只存缩略图地址，但滚动时解码出来的位图还在全局图片缓存里。
     PaintingBinding.instance.imageCache.clear();
     if (mounted) {
@@ -1021,9 +1056,12 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     // 只有用户自己打开了自动缓存，才允许补回；默认关，清完就真的空着。
     if (ShortVideoAutoCache.enabled) ShortVideoAutoCache.schedule();
     if (!mounted) return;
+    final scope = choice == 'all'
+        ? '全部'
+        : (choice == 'douyin' ? '抖音' : 'TikTok');
     SmartDialog.showToast(
       freed > 0
-          ? '已清空 ${_fmtBytes(freed)}，不会再自动下载'
+          ? '已清空$scope ${_fmtBytes(freed)}，不会再自动下载'
           : '缓存已经是空的',
     );
   }

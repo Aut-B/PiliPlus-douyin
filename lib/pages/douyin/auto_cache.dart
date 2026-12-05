@@ -51,12 +51,17 @@ abstract final class ShortVideoAutoCache {
   static int lastFailed = 0;
   static int lastDoneAt = 0;
 
-  static List<ShortVideo> collectVideos() {
+  /// 按平台收集待缓存条目；[platform] 为空时返回全部（合并播放列表里的）。
+  ///
+  /// 分开收集是为了让两个平台的自动缓存互不干扰：抖音的下载失败/被淘汰
+  /// 不会牵动 TikTok 的队列，反之亦然。
+  static List<ShortVideo> collectVideos({String platform = ''}) {
     final byKey = <String, ShortVideo>{};
     // 正在播 / 刚播过的条目优先，容量不够时也要先保住它们。
     final recent = _recentKeys();
     if (recent.isNotEmpty) {
       for (final video in ShortVideoRepo.loadAll()) {
+        if (platform.isNotEmpty && video.platform != platform) continue;
         if (!recent.contains(video.key)) continue;
         byKey.putIfAbsent(video.key, () => video);
       }
@@ -64,7 +69,9 @@ abstract final class ShortVideoAutoCache {
     // 播放列表是用户明确要连着播的，整份都值得落盘。
     for (final item in ShortVideoPlaylistRepo.load()) {
       final video = item.short;
-      if (video != null) byKey.putIfAbsent(video.key, () => video);
+      if (video == null) continue;
+      if (platform.isNotEmpty && video.platform != platform) continue;
+      byKey.putIfAbsent(video.key, () => video);
     }
     return byKey.values.toList(growable: false);
   }
@@ -114,36 +121,49 @@ abstract final class ShortVideoAutoCache {
       all.map((video) => video.key),
       keep: keep,
     );
-    // 先按机型硬上限清一轮（6S 是 350MB），别让旧缓存挤占新条目的空间。
+    // 先按机型硬上限清一轮，别让旧缓存挤占新条目的空间。
+    // prune 内部已经按平台分别压，这里不用再分。
     await ShortVideoMediaCache.enforceLimit();
-    // 目录已经到上限时不再往里塞：否则下载 → prune 删旧 → 下次再下，白耗流量。
-    var used = await ShortVideoMediaCache.size();
-    final limit = ShortVideoMediaCache.limitBytes;
+    // 两个平台分开下：各算各的占用、各比各的上限。混在一起算的话，
+    // 抖音那批长期可用的缓存会被 TikTok 反复过期的条目挤掉。
     var failed = 0;
-    for (final video in all) {
-      if (used >= limit && !keep.contains(video.key)) break;
-      // 单条失败绝不能中断整批：以前一个 403 会让后面的收藏全部不下。
-      try {
-        if (await ShortVideoMediaCache.localPath(video, track: false) != null) {
-          _attempts.remove(video.key);
-          continue;
-        }
-        if ((_attempts[video.key] ?? 0) >= maxAttempts) continue;
-        final result = await _fetchOne(video);
-        if (!result.ok) {
+    for (final platform in const ['douyin', 'tiktok']) {
+      final videos = all
+          .where((video) => video.platform == platform)
+          .toList(growable: false);
+      if (videos.isEmpty) continue;
+      final limit = ShortVideoMediaCache.platformLimitBytes(platform);
+      final sizes = await ShortVideoMediaCache.sizeByPlatform();
+      var used = sizes[platform] ?? 0;
+      for (final video in videos) {
+        if (used >= limit && !keep.contains(video.key)) break;
+        // 单条失败绝不能中断整批：以前一个 403 会让后面的收藏全部不下。
+        try {
+          if (await ShortVideoMediaCache.localPath(
+                video,
+                track: false,
+              ) !=
+              null) {
+            _attempts.remove(video.key);
+            continue;
+          }
+          if ((_attempts[video.key] ?? 0) >= maxAttempts) continue;
+          final result = await _fetchOne(video);
+          if (!result.ok) {
+            failed++;
+            continue;
+          }
+          final path = result.path;
+          if (path != null) {
+            try {
+              used += await File(path).length();
+            } catch (_) {}
+          }
+          if (used >= limit) break;
+        } catch (_) {
+          _bump(video.key);
           failed++;
-          continue;
         }
-        final path = result.path;
-        if (path != null) {
-          try {
-            used += await File(path).length();
-          } catch (_) {}
-        }
-        if (used >= limit) break;
-      } catch (_) {
-        _bump(video.key);
-        failed++;
       }
     }
     lastFailed = failed;

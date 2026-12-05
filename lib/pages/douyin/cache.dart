@@ -163,8 +163,34 @@ abstract final class ShortVideoMediaCache {
       ? _protectedKeys
       : <String>{..._protectedKeys, ..._manualKeys};
 
-  /// 当前机型的缓存硬上限（字节）。
+  /// 当前机型的缓存硬上限（字节），两平台合计。
   static int get limitBytes => ShortVideoPerf.cacheLimitBytes;
+
+  /// 单平台缓存上限（字节）。
+  ///
+  /// 为什么要分平台：抖音和 TikTok 的直链寿命完全不同——抖音的
+  /// `iesdouyin/aweme/v1/play` 长期可用，TikTok 的 `play_addr` 是限时签名，
+  /// 几小时就 403。混在一个池子里时，TikTok 那批过期条目会不断被重新下载，
+  /// 把抖音已经能正常播的缓存挤掉，反过来也成立。分开之后各清各的，
+  /// 一边的问题不会污染另一边。
+  ///
+  /// 数值按机型内存给，不是拍脑袋：
+  /// - 6S（2GB / 16G 存储，实际只剩几百 MB）：两平台各 128MB，合计 256MB，
+  ///   比原来单池 350MB 更小——用户的核心痛点是「存不下」，宁可少缓存。
+  ///   单条抖音视频 720p 约 5~10MB，128MB 约 12~25 条，够连着看一轮。
+  /// - 其它机型：各 1.5GB，合计 3GB，与原来单池 3GB 总占用持平。
+  static int platformLimitBytes(String platform) {
+    return ShortVideoPerf.lowMemory
+        ? 128 * 1024 * 1024
+        : 1536 * 1024 * 1024;
+  }
+
+  /// 文件名 → 平台。缓存文件名固定是 `<platform>_<id>.mp4`。
+  static String platformOfFile(String fileName) {
+    final separator = fileName.indexOf('_');
+    if (separator <= 0) return '';
+    return fileName.substring(0, separator);
+  }
 
   static String _fileKeyOf(String fileName) {
     if (!fileName.endsWith('.mp4')) return '';
@@ -490,37 +516,85 @@ abstract final class ShortVideoMediaCache {
   static Future<void> _pruneOnce() async {
     // 上限取决于机型内存，先探测一次；否则 6S 在首次下载前会误用 3GB。
     await ShortVideoPerf.ensureProbed();
-    final limit = ShortVideoPerf.cacheLimitBytes;
     final dir = await _ensureDir();
     if (!await dir.exists()) return;
-    final entries = <({File file, DateTime at, int size, String key})>[];
-    var total = 0;
+    final entries = <({
+      File file,
+      DateTime at,
+      int size,
+      String key,
+      String platform,
+    })>[];
     // 崩溃留下的 .part 既占盘又永远不会被淘汰；一小时以上的视为陈旧，
     // 计入总量并参与淘汰。进行中的下载会持续刷新 mtime，不会被误删。
     final stalePartBefore = DateTime.now().subtract(const Duration(hours: 1));
     await for (final entity in dir.list()) {
       if (entity is! File) continue;
       final isPart = entity.path.endsWith('.part');
+      final name = entity.uri.pathSegments.last;
       try {
         final at = await entity.lastModified();
         if (isPart && at.isAfter(stalePartBefore)) continue;
         final size = await entity.length();
-        total += size;
         entries.add((
           file: entity,
           at: at,
           size: size,
-          key: isPart ? '' : _fileKeyOf(entity.uri.pathSegments.last),
+          key: isPart ? '' : _fileKeyOf(name),
+          platform: platformOfFile(name),
         ));
       } catch (_) {}
     }
-    if (total <= limit || entries.isEmpty) return;
+    if (entries.isEmpty) return;
 
-    final entryKeys = entries
+    // 按平台分别压：抖音超了只删抖音，TikTok 超了只删 TikTok。
+    // 旧版单池逻辑会把两个平台混在一起按时间淘汰，抖音能播的条目会被
+    // TikTok 那批反复过期的条目挤掉——这正是「清了又满、满了又把好的删了」。
+    for (final platform in _cachePlatforms(entries)) {
+      final scoped = entries
+          .where((entry) => entry.platform == platform)
+          .toList(growable: false);
+      if (scoped.isEmpty) continue;
+      var total = 0;
+      for (final entry in scoped) {
+        total += entry.size;
+      }
+      final limit = platform.isEmpty
+          ? ShortVideoPerf.cacheLimitBytes
+          : platformLimitBytes(platform);
+      if (total <= limit) continue;
+      await _prunePlatform(scoped, limit);
+    }
+  }
+
+  /// 需要单独压的平台集合；识别不出平台的残留（旧文件名）归到空串，
+  /// 仍然按机型总上限处理，不会因为它们永远占着空间。
+  static Set<String> _cachePlatforms(
+    List<({File file, DateTime at, int size, String key, String platform})>
+    entries,
+  ) {
+    final platforms = <String>{};
+    for (final entry in entries) {
+      platforms.add(entry.platform);
+    }
+    return platforms;
+  }
+
+  /// 按平台淘汰：普通文件优先删最旧，受保护/正在播的最后才动。
+  static Future<void> _prunePlatform(
+    List<({File file, DateTime at, int size, String key, String platform})>
+    scoped,
+    int limit,
+  ) async {
+    var total = 0;
+    for (final entry in scoped) {
+      total += entry.size;
+    }
+    final entryKeys = scoped
         .map((entry) => entry.key)
         .where((key) => key.isNotEmpty)
         .toSet();
-    final remaining = [...entries];
+    final remaining = [...scoped];
     while (total > limit && remaining.isNotEmpty) {
       // 每一步都重读当前播放顺序，prune 期间刚起播的条目不按旧快照删。
       final keepNow = _activeKeepKeys();
@@ -533,7 +607,7 @@ abstract final class ShortVideoMediaCache {
       final fallbackKey = diskKeep ? '' : _fallbackKeyOf(remaining, protectNow);
 
       bool protectedKeep(
-        ({File file, DateTime at, int size, String key}) entry,
+        ({File file, DateTime at, int size, String key, String platform}) entry,
       ) => entry.key.isNotEmpty && keepNow.contains(entry.key);
       final ordinary =
           remaining
@@ -579,7 +653,8 @@ abstract final class ShortVideoMediaCache {
   ///
   /// key 为空的非视频残留不享受保底，否则它们会一直占着上限。
   static String _fallbackKeyOf(
-    List<({File file, DateTime at, int size, String key})> entries,
+    List<({File file, DateTime at, int size, String key, String platform})>
+    entries,
     Set<String> protectKeys,
   ) {
     final protectedEntries = entries
@@ -606,6 +681,70 @@ abstract final class ShortVideoMediaCache {
       final part = File('${file.path}.part');
       if (await part.exists()) await part.delete();
     } catch (_) {}
+  }
+
+  /// 只清某个平台的缓存，另一个平台一条不动。
+  ///
+  /// 返回实际删掉的字节数。清完把这个平台的播放历史与保护名单一起摘掉，
+  /// 否则下一次 prune 还按旧名单认为「这些应该留着」。
+  static Future<int> clearPlatform(String platform) async {
+    if (platform.isEmpty) return 0;
+    var freed = 0;
+    Future<void> wipe(Directory dir) async {
+      try {
+        if (!await dir.exists()) return;
+        await for (final entity in dir.list()) {
+          if (entity is! File) continue;
+          final name = entity.uri.pathSegments.last;
+          if (platformOfFile(name) != platform) continue;
+          try {
+            try {
+              freed += await entity.length();
+            } catch (_) {}
+            await entity.delete();
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    try {
+      await wipe(await _ensureDir());
+    } catch (_) {}
+    try {
+      await wipe(
+        Directory('$tmpDirPath${Platform.pathSeparator}short_video'),
+      );
+    } catch (_) {}
+    _playbackKeys.removeWhere((key) => key.startsWith('$platform:'));
+    _protectedKeys = _protectedKeys
+        .where((key) => !key.startsWith('$platform:'))
+        .toSet();
+    _keepKeys = _keepKeys.where((key) => !key.startsWith('$platform:')).toSet();
+    _manualKeys = _manualKeys
+        .where((key) => !key.startsWith('$platform:'))
+        .toSet();
+    return freed;
+  }
+
+  /// 按平台统计占用（字节）。只读，不删任何东西。
+  ///
+  /// 存储页要分平台显示时用它；扫盘一次把两个平台一起算完，避免
+  /// 两次目录遍历（6S 上目录里可能有一两百个文件）。
+  static Future<Map<String, int>> sizeByPlatform() async {
+    final result = <String, int>{};
+    try {
+      final dir = await _ensureDir();
+      if (!await dir.exists()) return result;
+      await for (final entity in dir.list()) {
+        if (entity is! File) continue;
+        final platform = platformOfFile(entity.uri.pathSegments.last);
+        if (platform.isEmpty) continue;
+        try {
+          result[platform] = (result[platform] ?? 0) + await entity.length();
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return result;
   }
 
   /// 清空整个短视频缓存目录。
