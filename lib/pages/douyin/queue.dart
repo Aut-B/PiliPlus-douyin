@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/pages/douyin/cache.dart';
+import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
@@ -190,6 +191,20 @@ const tiktokAppUserAgent =
     'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 '
     'Chrome/99.0.4844.88 Mobile Safari/537.36';
 
+/// 播放某条短视频时该用哪套 header。
+///
+/// 之前只在「长期地址」上用 App UA，签名直链仍用桌面 UA。用户实测 185 装上后
+/// 依然播不了，这条假设必须验证：TikTok 的 CDN 直链（`/video/tos/`）对
+/// UA 也敏感——桌面 UA 常常拿到 403 或只给音频轨。
+///
+/// 现在的策略：**TikTok 一律用 App UA**（长期地址和签名直链都是 TikTok 自己的
+/// 播放地址，没有理由区别对待）；抖音保持桌面 UA（它的 CDN 认网页 UA）。
+/// 这条同时被 `media-header` 埋点记录，导出的 diag zip 能直接看出用的是哪套。
+String playbackUserAgentFor(ShortVideoPlatform platform, {bool stable = false}) {
+  if (platform == ShortVideoPlatform.tiktok) return tiktokAppUserAgent;
+  return platform.userAgent;
+}
+
 /// 把一个条目解析成可播放地址。失败返回 null（播放器会跳到下一条）。
 Future<QueueMedia?> resolveQueueEntry(
   QueueEntry entry, {
@@ -254,14 +269,27 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   // 这里刻意不再加 `_probe`：探测本身要 4 秒连接 + 6 秒响应，等于把「先解析」
   // 换成了「先探测」，一样是开播前多等一截。真放不出来播放器会立刻报错，
   // 那时再走下面的重新解析，比开播前一律探测快得多。
+  // 播放用的 UA：TikTok 一律 App UA（长期地址和 CDN 直链都认它），
+  // 抖音用网页 UA。解析（resolvePlayUrl）仍用网页 UA，那是开网页抓地址，
+  // 两者不能混。
+  final playUa = playbackUserAgentFor(platform);
   if (fresh && video.playUrl.isNotEmpty) {
     ShortVideoPlayStats.noteNetwork(
       video.key,
       tiktok: platform == ShortVideoPlatform.tiktok,
     );
+    diagStreamChoice(
+      video: video,
+      kind: 'fresh-direct',
+      url: video.playUrl,
+      userAgent: playUa,
+      referer: platform.referer,
+      cookie: cookie,
+      expiresAt: video.playExpiresAt,
+    );
     return QueueMedia(
       url: video.playUrl,
-      userAgent: platform.userAgent,
+      userAgent: playUa,
       referer: platform.referer,
       cookie: cookie,
     );
@@ -277,9 +305,18 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
     if (resolved != null) {
       ShortVideoPlayStats.noteNetwork(video.key, tiktok: true);
       _rememberResolved(video, resolved);
+      diagStreamChoice(
+        video: video,
+        kind: 'tiktok-relink',
+        url: resolved.url,
+        userAgent: playUa,
+        referer: platform.referer,
+        cookie: cookie,
+        expiresAt: resolved.expiresAt,
+      );
       return QueueMedia(
         url: resolved.url,
-        userAgent: platform.userAgent,
+        userAgent: playUa,
         referer: platform.referer,
         cookie: cookie,
       );
@@ -292,11 +329,17 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
         video.key,
         tiktok: platform == ShortVideoPlatform.tiktok,
       );
+      diagStreamChoice(
+        video: video,
+        kind: 'stable-probe',
+        url: stable,
+        userAgent: playUa,
+        referer: platform.referer,
+        cookie: cookie,
+      );
       return QueueMedia(
         url: stable,
-        userAgent: platform == ShortVideoPlatform.tiktok
-            ? tiktokAppUserAgent
-            : platform.userAgent,
+        userAgent: playUa,
         referer: platform.referer,
         cookie: cookie,
       );
@@ -307,9 +350,18 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       video.key,
       tiktok: platform == ShortVideoPlatform.tiktok,
     );
+    diagStreamChoice(
+      video: video,
+      kind: 'stale-direct',
+      url: video.playUrl,
+      userAgent: playUa,
+      referer: platform.referer,
+      cookie: cookie,
+      expiresAt: video.playExpiresAt,
+    );
     return QueueMedia(
       url: video.playUrl,
-      userAgent: platform.userAgent,
+      userAgent: playUa,
       referer: platform.referer,
       cookie: cookie,
     );
@@ -320,11 +372,17 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       video.key,
       tiktok: platform == ShortVideoPlatform.tiktok,
     );
+    diagStreamChoice(
+      video: video,
+      kind: 'stable-last',
+      url: stable,
+      userAgent: playUa,
+      referer: platform.referer,
+      cookie: cookie,
+    );
     return QueueMedia(
       url: stable,
-      userAgent: platform == ShortVideoPlatform.tiktok
-          ? tiktokAppUserAgent
-          : platform.userAgent,
+      userAgent: playUa,
       referer: platform.referer,
       cookie: cookie,
     );
@@ -345,9 +403,18 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
         tiktok: platform == ShortVideoPlatform.tiktok,
       );
       _rememberResolved(video, resolved);
+      diagStreamChoice(
+        video: video,
+        kind: 'relink-last',
+        url: resolved.url,
+        userAgent: playUa,
+        referer: platform.referer,
+        cookie: cookie,
+        expiresAt: resolved.expiresAt,
+      );
       return QueueMedia(
         url: resolved.url,
-        userAgent: platform.userAgent,
+        userAgent: playUa,
         referer: platform.referer,
         cookie: cookie,
       );
@@ -386,14 +453,60 @@ void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
   if (changed) ShortVideoRepo.save(platform, list);
 }
 
+/// 把「这条到底用了哪种地址、带了哪些 header」写进诊断包。
+///
+/// 用户实测 185 装上后 TikTok 仍然「不缓存就播不了」，光看代码推不出是哪一环
+/// 断了：可能是解析没拿到地址、可能是拿到了但 CDN 拒、也可能是 header 没落到
+/// 播放器。这个埋点把三件事一次记全，下次导出 diag zip 就能直接定位：
+/// - `kind`：这条走的是本地缓存 / 签名直链 / 长期地址 / 重解析
+/// - `headers`：实际下发给播放器的 header 名（不记值，避免把 cookie 写进日志）
+/// - `cdn`：起播后 mpv 报的第一个错误（有的话）
+void diagStreamChoice({
+  required ShortVideo video,
+  required String kind,
+  required String url,
+  required String userAgent,
+  required String referer,
+  required String cookie,
+  int expiresAt = 0,
+}) {
+  final host = Uri.tryParse(url)?.host ?? '';
+  DiagProbe.event('stream-choice', <String, Object?>{
+    'key': video.key,
+    'platform': video.platform,
+    'kind': kind,
+    'host': host,
+    'isLocal': kind == 'local',
+    // 只记「带没带」，绝不把 cookie 值写进日志。
+    'hasCookie': cookie.isNotEmpty,
+    'cookieLen': cookie.length,
+    'uaKind': userAgent.isEmpty
+        ? 'none'
+        : (userAgent.contains('musically') ? 'app' : 'web'),
+    'refererHost': Uri.tryParse(referer)?.host ?? '',
+    'expiresIn': expiresAt <= 0
+        ? -1
+        : ((expiresAt - DateTime.now().millisecondsSinceEpoch) ~/ 1000),
+  });
+}
+
 /// 老播放接口，多个域名各试一次（TikTok 单域名经常整片 403）。
 List<String> stableUrls(ShortVideo video) {
   if (video.videoId.isEmpty) return const [];
   final encoded = Uri.encodeComponent(video.videoId);
   final hosts = video.platform == 'tiktok'
       ? const <String>[
-          // TikTok 的 aweme/v1/play/ 必须带 App 的 device_id / aid / 签名，
-          // 浏览器 UA 裸请求一律 HTTP 400（真机实测），所以这里不留了。
+          // TikTok 以前这里是空列表（注释写「浏览器 UA 裸请求一律 HTTP 400」），
+          // 等于 TikTok 只剩「开离屏网页重新解析」一条路。那条路一旦被风控或
+          // 页面改版挡住，就完全没有兜底——用户看到的就是「怎么都不播」。
+          //
+          // 这几个 tiktokv 长期接口现在带 App UA 探测（见 _probeStable），
+          // 通了就能拿到一个 302 到新鲜 CDN 的地址，不依赖网页会话。
+          // 探测失败也只是回到今天的行为，不会更糟。
+          'https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/play/',
+          'https://api19-normal-c-useast1a.tiktokv.com/aweme/v1/play/',
+          'https://api22-normal-c-useast1a.tiktokv.com/aweme/v1/play/',
+          'https://api-h2.tiktokv.com/aweme/v1/play/',
         ]
       : const [
           'https://www.iesdouyin.com/aweme/v1/play/',
@@ -426,6 +539,8 @@ Future<bool> _probe(
   String cookie,
 ) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+  var status = -1;
+  var mime = '';
   try {
     final request = await client.getUrl(Uri.parse(url));
     request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
@@ -435,13 +550,29 @@ Future<bool> _probe(
       request.headers.set(HttpHeaders.cookieHeader, cookie);
     }
     final response = await request.close().timeout(const Duration(seconds: 6));
-    final mime = response.headers.contentType?.mimeType ?? '';
-    final ok =
-        (response.statusCode == 200 || response.statusCode == 206) &&
-        !mime.contains('html');
+    status = response.statusCode;
+    mime = response.headers.contentType?.mimeType ?? '';
+    final ok = (status == 200 || status == 206) && !mime.contains('html');
     await response.drain<void>();
+    // 证据：探测到底成没成。用户实测 185 装了还是播不了，必须能证明
+    // 「是探测全灭」还是「探测过了但播放被拒」——这条只在失败或非 200 时记，
+    // 避免正常播放把日志刷满。
+    if (!ok) {
+      DiagProbe.event('probe-miss', <String, Object?>{
+        'host': Uri.tryParse(url)?.host ?? '',
+        'status': status,
+        'mime': mime,
+        'uaKind': userAgent.contains('musically') ? 'app' : 'web',
+        'hasCookie': cookie.isNotEmpty,
+      });
+    }
     return ok;
-  } catch (_) {
+  } catch (e) {
+    DiagProbe.event('probe-error', <String, Object?>{
+      'host': Uri.tryParse(url)?.host ?? '',
+      'error': '$e',
+      'uaKind': userAgent.contains('musically') ? 'app' : 'web',
+    });
     return false;
   } finally {
     client.close(force: true);

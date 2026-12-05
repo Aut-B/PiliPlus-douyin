@@ -1227,6 +1227,23 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
           // 或空响应，表现就是「解析成功但一播就失败，必须先缓存」。
           cookie: media.cookie.isEmpty ? null : media.cookie,
         );
+        // 证据：header 到底有没有下发到 mpv。
+        //
+        // 用户实测 185 装上后仍然「不缓存就播不了」，光看「传了参数」不算数——
+        // 这里把真正交给播放器的内容记下来（只记有没有、长度、UA 类型，
+        // 不记 cookie 值），配合 stream-choice 就能分清是「没传」还是「传了被拒」。
+        DiagProbe.event('media-header', <String, Object?>{
+          'key': entry.key,
+          'index': target,
+          'hasUa': media.userAgent.isNotEmpty,
+          'hasReferer': media.referer.isNotEmpty,
+          'hasCookie': media.cookie.isNotEmpty,
+          'cookieLen': media.cookie.length,
+          'uaKind': media.userAgent.isEmpty
+              ? 'none'
+              : (media.userAgent.contains('musically') ? 'app' : 'web'),
+          'urlHost': Uri.tryParse(media.url)?.host ?? '',
+        });
       } else {
         _player.overrideMediaHeader();
       }
