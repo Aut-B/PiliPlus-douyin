@@ -847,7 +847,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _videoPlayerController?.setMediaHeader(
       userAgent: userAgent ?? BrowserUa.pc,
       referer: referer ?? HttpString.baseUrl,
-      headers: headers.isEmpty ? null : headers,
+      // 这里必须传空 map 而不是 null：media_kit 的 setHeader 在 headers 为
+      // null 时**完全不碰** http-header-fields，上一条的 Cookie 会残留。
+      // 上一条是 TikTok（带 cookie）、这条是本地文件或抖音（无 cookie）时，
+      // 就会拿别人的会话去打 CDN——既可能 403，也可能串到别的账号上下文。
+      headers: headers,
     );
   }
 
@@ -1073,6 +1077,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // cookie 同样要下发：抖音/TikTok 的 CDN 会校验网页会话，只有 UA+referer
     // 拿到的仍是 403。走 http-header-fields 而不是 mpv 的 cookie 属性，
     // 这样和 UA/referer 一起在同一个时机生效。
+    //
+    // 空 map 也要传（不能传 null）：setHeader 在 null 时完全不碰
+    // http-header-fields，上一条的 Cookie 会残留到这一条。
     final headerFields = <String, String>{
       if (mediaCookie != null && mediaCookie!.isNotEmpty)
         'Cookie': mediaCookie!,
@@ -1081,13 +1088,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       player.setMediaHeader(
         userAgent: BrowserUa.pc,
         referer: HttpString.baseUrl,
-        headers: headerFields.isEmpty ? null : headerFields,
+        headers: headerFields,
       );
     } else {
       player.setMediaHeader(
         userAgent: mediaUserAgent ?? BrowserUa.pc,
         referer: mediaReferer ?? HttpString.baseUrl,
-        headers: headerFields.isEmpty ? null : headerFields,
+        headers: headerFields,
       );
     }
 
