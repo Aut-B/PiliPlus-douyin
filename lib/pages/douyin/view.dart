@@ -690,6 +690,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         playUrl: resolved.url,
         videoId: link.videoId,
         updatedAt: DateTime.now().millisecondsSinceEpoch / 1000,
+        // 把这条直链的真实有效期一起存下来：下次播放就能判断它还能不能
+        // 直接用，而不是靠 updatedAt 猜（那个值是「记录写入时间」，与
+        // 签名何时失效无关，同步过的条目因此一直被误判成「新鲜」）。
+        playExpiresAt: resolved.expiresAt,
       );
       existing.insert(0, video);
       final written = ShortVideoRepo.save(target, existing);

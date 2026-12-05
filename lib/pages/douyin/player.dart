@@ -368,6 +368,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 保证「重试一次」不会变成死循环。
   final Set<String> _biliPlayurlRetried = <String>{};
 
+  /// 已经为哪些短视频条目做过「播放失败 → 回网页重新解析」的回退。
+  ///
+  /// 同样按 key 只回退一次：抖音/TikTok 的签名直链可能在解析出来之后立刻
+  /// 被判过期（CDN 会话绑定比 cookie 更严），不设上限就会变成
+  /// 「失败→重解析→再失败→再重解析」的死循环，把电和流量耗光。
+  final Set<String> _shortRelinkRetried = <String>{};
+
   /// B 站首帧超时重开后，是否真正走到了「已起播、等首帧」阶段。
   ///
   /// 只给 [_retryBiliWithFreshPlayurl] 判断重开是不是在解析/加载阶段就
@@ -1394,6 +1401,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         hwdec: hwdec,
       );
       if (source == 'bili-retry') _biliRetryOpenSucceeded = true;
+      // 起播成功就把「已回退过」的标记撤掉：这条已经证明能播，下次它再
+      // 因为直链过期而失败时（可能几小时后）应该还有一次回退机会。
+      _shortRelinkRetried.remove(entry.key);
       _pushProgress(force: true);
       DiagProbe.openPhase('played');
       DiagProbe.playItem(
@@ -1421,6 +1431,37 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       openError = '$error';
       _currentMediaUrl = null;
       if (mounted) setState(() => _error = '播放失败：$error');
+      // 短视频（抖音/TikTok）流式播放失败时，回网页重新解析一次再试。
+      //
+      // 直链是 CDN 限时签名，可能在解析完成到真正起播之间就失效（会话绑定
+      // 比 cookie 更严时尤其明显）。以前这种情况直接停在报错，用户只能
+      // 先手动缓存——「必须先缓存才能看」有一半是这条造成的。
+      // 只回退一次：同一条失败过就不再试，避免死循环。
+      if (target >= 0 && target < _queue.length) {
+        final entry = _queue[target];
+        final shortVideo = entry.short;
+        if (shortVideo != null && _shortRelinkRetried.add(entry.key)) {
+          DiagProbe.event('short-relink-retry', <String, Object?>{
+            'key': entry.key,
+            'index': target,
+            'source': source,
+            'error': openError,
+          });
+          // 丢掉这条的直链缓存，强制重新解析；已有本地缓存时 _resolveMedia
+          // 会直接命中磁盘，不会白跑一次网络。
+          ShortVideoWeb.clearPlayUrlCache(shortVideo);
+          if (mounted && !_disposed && !_leaving) {
+            unawaited(
+              Future<void>.delayed(const Duration(milliseconds: 120), () {
+                if (!mounted || _disposed || _leaving) return;
+                unawaited(
+                  _open(target, source: source, uncachedResolve: true),
+                );
+              }),
+            );
+          }
+        }
+      }
     } finally {
       if (beganOpen) {
         DiagProbe.endOpen(error: openError);

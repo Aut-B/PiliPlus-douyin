@@ -1526,7 +1526,31 @@ struct ShortVideoPlayMeta {
       "cover": cover,
       "durationMs": durationMs,
       "reason": reason,
+      // 直链自己的有效期：Dart 侧靠它判断「还新鲜」而不是用记录写入时间猜。
+      // 取不到就是 0（未知），调用方会当成不新鲜多解析一次，绝不会误用过期地址。
+      "expiresAt": ShortVideoPlayMeta.expiresAt(of: url),
     ]
+  }
+
+  /// 从 CDN 直链里取过期时间（毫秒时间戳）。取不到返回 0。
+  ///
+  /// 抖音/TikTok 把有效期写在查询串：`expire` / `x-expires` / `Expires`，
+  /// 单位有秒也有毫秒，按位数判断（10 位秒、13 位毫秒）。
+  static func expiresAt(of url: String) -> Int {
+    guard !url.isEmpty,
+          let components = URLComponents(string: url),
+          let items = components.queryItems else { return 0 }
+    let keys: Set<String> = ["expire", "x-expires", "Expires", "expires", "x-expire"]
+    for item in items {
+      guard let name = item.name as String?,
+            keys.contains(name),
+            let raw = item.value,
+            let value = Int64(raw),
+            value > 0 else { continue }
+      // 13 位以上按毫秒；10 位按秒。
+      return value > 100_000_000_000 ? Int(value) : Int(value * 1000)
+    }
+    return 0
   }
 
   static func emptyPayload(reason: String) -> [String: Any] {
@@ -1812,9 +1836,16 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
           return
         }
         if self.uriFallback == nil, let pickedURI = pickedURI {
-          self.uriFallback = "https://www.iesdouyin.com/aweme/v1/play/"
-            + "?video_id=\(pickedURI)&ratio=720p&line=0"
-          self.uriFoundAt = self.ticks
+          // 只有抖音能用 `aweme/v1/play` 拼兜底：`play_addr.uri` 是抖音自己的
+          // 播放接口参数。TikTok 的 uri 与这个域名/参数格式完全不通用，拼出来
+          // 必然 400/404——以前两个平台共用这段，TikTok 拿到的是一个死地址，
+          // 反而把「解析失败」伪装成「解析成功但播不了」。TikTok 这里不拼，
+          // 让它继续走 embed 页/直链，拿不到就明确失败，由播放侧回退重解析。
+          if self.platform == "douyin" {
+            self.uriFallback = "https://www.iesdouyin.com/aweme/v1/play/"
+              + "?video_id=\(pickedURI)&ratio=720p&line=0"
+            self.uriFoundAt = self.ticks
+          }
         }
         if login { self.loginDetected = true }
       }

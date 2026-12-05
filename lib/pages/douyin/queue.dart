@@ -4,6 +4,7 @@ import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/pages/douyin/cache.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
+import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
 
 /// 播放队列里的一条。
@@ -223,8 +224,26 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   }
   final platform =
       ShortVideoPlatform.fromId(video.platform) ?? ShortVideoPlatform.douyin;
-  final age = DateTime.now().millisecondsSinceEpoch / 1000 - video.updatedAt;
-  final fresh = video.updatedAt > 0 && age >= 0 && age < 30 * 60;
+  // 「这条直链还能不能直接用」不能再靠 `updatedAt` 猜。
+  //
+  // `updatedAt` 是「这条记录最后一次被写入的时间」：15PM 解析完同步到 6S 时，
+  // 它等于同步那一刻，而签名直链早在几小时前就过期了。用它判新鲜，等于把
+  // 一个 403 地址当成刚签发的交给播放器——用户看到的就是「同步过来的看不了」。
+  //
+  // 现在看两件事：
+  // 1. 条目自己记着真实过期时间（`playExpiresAt`）就用它，最准；
+  // 2. 没记过（老数据 / 从网页抓来的）才退回 `updatedAt` 30 分钟窗口，
+  //    而且这时要求地址确实是本次写入之后才可能签发的——仍然是猜测，
+  //    所以只当「可以一试」，失败由播放侧回退重解析兜住。
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  final bool fresh;
+  if (video.playExpiresAt > 0) {
+    // 留 5 分钟余量：解析完到真正起播还要走 setDataSource。
+    fresh = video.playExpiresAt - nowMs > 5 * 60 * 1000;
+  } else {
+    final age = nowMs / 1000 - video.updatedAt;
+    fresh = video.updatedAt > 0 && age >= 0 && age < 30 * 60;
+  }
   // 新鲜的签名直链直接播，不要先绕一次网络解析。
   //
   // 以前 TikTok 是无条件先 `resolvePlayUrl`：哪怕手里这条直链 30 分钟内都有效，
@@ -257,6 +276,7 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
     );
     if (resolved != null) {
       ShortVideoPlayStats.noteNetwork(video.key, tiktok: true);
+      _rememberResolved(video, resolved);
       return QueueMedia(
         url: resolved.url,
         userAgent: platform.userAgent,
@@ -324,6 +344,7 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
         video.key,
         tiktok: platform == ShortVideoPlatform.tiktok,
       );
+      _rememberResolved(video, resolved);
       return QueueMedia(
         url: resolved.url,
         userAgent: platform.userAgent,
@@ -333,6 +354,36 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
     }
   }
   return null;
+}
+
+/// 把刚解析出来的直链和它的有效期写回收藏条目。
+///
+/// 不写回的话，每次播放都要重新开一次离屏网页解析（6S 上一条要几秒），
+/// 而且刚解析完的地址在内存缓存里活不过 20 分钟。写回之后下一次直接用
+/// `playExpiresAt` 判断，新鲜就跳过解析。
+///
+/// 只改这两个字段，不动 `updatedAt`——它是同步/去重的依据，被播放改写会
+/// 让「远端谁更新」判错。
+void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
+  if (resolved.url.isEmpty) return;
+  if (video.playUrl == resolved.url &&
+      video.playExpiresAt == resolved.expiresAt) {
+    return;
+  }
+  final platform = ShortVideoPlatform.fromId(video.platform);
+  if (platform == null) return;
+  final list = ShortVideoRepo.load(platform);
+  var changed = false;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].key != video.key) continue;
+    list[i] = list[i].copyWith(
+      playUrl: resolved.url,
+      playExpiresAt: resolved.expiresAt,
+    );
+    changed = true;
+    break;
+  }
+  if (changed) ShortVideoRepo.save(platform, list);
 }
 
 /// 老播放接口，多个域名各试一次（TikTok 单域名经常整片 403）。

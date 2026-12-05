@@ -261,6 +261,7 @@ class ShortVideo {
     required this.playUrl,
     this.videoId = '',
     this.updatedAt = 0,
+    this.playExpiresAt = 0,
   });
 
   final String id;
@@ -275,6 +276,13 @@ class ShortVideo {
   /// 签名，同步到别的手机、或者放几个小时之后都还能播。
   final String videoId;
   final double updatedAt;
+
+  /// `playUrl` 这条直链的真实过期时间（毫秒时间戳），0 表示未知。
+  ///
+  /// 与 [updatedAt] 是两件事：`updatedAt` 记的是「这条记录最后被写入」，
+  /// 同步/去重/补封面都会改它；这里只记 CDN 签名什么时候失效。
+  /// 播放路径用它判断能不能直接用这条地址，不再靠写入时间猜。
+  final int playExpiresAt;
 
   /// 不带过期签名的播放地址；没有 `videoId` 时返回 null。
   String? get stableUrl {
@@ -321,6 +329,7 @@ class ShortVideo {
     String? playUrl,
     String? videoId,
     double? updatedAt,
+    int? playExpiresAt,
   }) => ShortVideo(
     id: id,
     platform: platform,
@@ -331,6 +340,7 @@ class ShortVideo {
     playUrl: playUrl ?? this.playUrl,
     videoId: videoId ?? this.videoId,
     updatedAt: updatedAt ?? this.updatedAt,
+    playExpiresAt: playExpiresAt ?? this.playExpiresAt,
   );
 
   Map<String, dynamic> toJson() => {
@@ -343,6 +353,7 @@ class ShortVideo {
     'playURL': playUrl,
     'videoID': videoId,
     'updatedAt': updatedAt,
+    'playExpiresAt': playExpiresAt,
   };
 
   factory ShortVideo.fromJson(Map<String, dynamic> json) {
@@ -359,6 +370,7 @@ class ShortVideo {
       playUrl: playUrl,
       videoId: '${json['videoID'] ?? json['videoId'] ?? ''}',
       updatedAt: (json['updatedAt'] as num?)?.toDouble() ?? 0,
+      playExpiresAt: (json['playExpiresAt'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -385,6 +397,7 @@ class ShortVideoResolved {
     this.author = '',
     this.cover = '',
     this.durationMs = 0,
+    this.expiresAt = 0,
   });
 
   final String url;
@@ -392,6 +405,28 @@ class ShortVideoResolved {
   final String author;
   final String cover;
   final int durationMs;
+
+  /// 这条直链的过期时间（毫秒时间戳），0 表示未知。
+  ///
+  /// 以前判断直链新不新鲜用的是收藏条目的 `updatedAt`——那是「这条记录最后
+  /// 一次被写入的时间」，跟 CDN 签名什么时候失效毫无关系。15PM 解析完同步到
+  /// 6S 的条目 `updatedAt` 是同步那一刻，直链却早就过期，于是被判成「新鲜」
+  /// 直接丢给播放器，必然播不了。
+  ///
+  /// 现在从直链本身取：CDN 的 `Expires` 头 / URL 里的 `expire`/`x-expires`
+  /// 参数。取不到就是 0，调用方按「未知」处理（宁可多解析一次）。
+  final int expiresAt;
+
+  /// 这条直链是否还值得直接用。
+  ///
+  /// 留 5 分钟余量：解析完成到真正起播之间还要走 setDataSource，掐着点用
+  /// 很容易刚好在起播那一刻过期。未知过期时间（0）视为「不确定」，由调用方
+  /// 决定——播放路径上宁可当它不新鲜，多解析一次也不要把 403 丢给用户。
+  bool get isFresh {
+    if (expiresAt <= 0) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return expiresAt - now > 5 * 60 * 1000;
+  }
 }
 
 /// 一次增量解析的结果。

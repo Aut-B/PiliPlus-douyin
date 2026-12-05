@@ -142,6 +142,16 @@ abstract final class ShortVideoWeb {
     _commentErrorCache.clear();
   }
 
+  /// 丢掉这一条的直链缓存，强制下一次 [resolvePlayUrl] 真的回网页重新解析。
+  ///
+  /// 播放失败回退时用：20 分钟缓存里那条地址已经证明放不出来，不清掉的话
+  /// 「重新解析」会原样返回同一个坏地址，回退就白做了。
+  static void clearPlayUrlCache(ShortVideo video) {
+    final key = '${video.platform}:${video.id}';
+    _playUrlCache.remove(key);
+    _playUrlAt.remove(key);
+  }
+
   /// 重新解析出来的直链，20 分钟内复用。
   static final Map<String, ShortVideoResolved> _playUrlCache = {};
   static final Map<String, DateTime> _playUrlAt = {};
@@ -196,6 +206,9 @@ abstract final class ShortVideoWeb {
             // `data:` 之类的大图进入收藏缓存。
             cover: ShortVideo.thumbnailCover(_metaText(raw['cover'])),
             durationMs: _metaInt(raw['durationMs']),
+            // 原生能给出 CDN 的过期时间就带上；给不出就 0，再由下面从
+            // URL 自己的签名参数里兜一层。两条都拿不到才算「未知」。
+            expiresAt: _expiresAt(raw['expiresAt'], value),
           );
         }
         final detail = raw['reason'];
@@ -223,6 +236,41 @@ abstract final class ShortVideoWeb {
   static int _metaInt(dynamic value) => value is num
       ? value.toInt()
       : int.tryParse('${value ?? ''}') ?? 0;
+
+  /// 直链过期时间（毫秒时间戳）。原生给不出时从 URL 的签名参数里取。
+  ///
+  /// 抖音/TikTok 的 CDN 直链把有效期写在查询串里，常见几种写法：
+  /// - `expire=1700000000`（秒）
+  /// - `x-expires=1700000000`（秒，TikTok 用）
+  /// - `Expires=1700000000000`（毫秒）
+  /// 单位靠位数判断：10 位当秒、13 位当毫秒。取不到就返回 0（未知），
+  /// 绝不瞎猜一个值——猜错会让调用方以为还新鲜，把 403 丢给播放器。
+  static int _expiresAt(dynamic native, String url) {
+    final fromNative = _metaInt(native);
+    if (fromNative > 0) return fromNative;
+    if (url.isEmpty) return 0;
+    final Uri uri;
+    try {
+      uri = Uri.parse(url);
+    } catch (_) {
+      return 0;
+    }
+    for (final key in const [
+      'expire',
+      'x-expires',
+      'Expires',
+      'expires',
+      'x-expire',
+    ]) {
+      final raw = uri.queryParameters[key];
+      if (raw == null || raw.isEmpty) continue;
+      final value = int.tryParse(raw);
+      if (value == null || value <= 0) continue;
+      // 10 位是秒，13 位是毫秒；其它位数按秒处理（CDN 都是这两个量级）。
+      return value > 100000000000 ? value : value * 1000;
+    }
+    return 0;
+  }
 
   /// 评论列表，同一条视频 10 分钟内复用，避免每次打开面板都开一次网页。
   static final Map<String, List<ShortVideoComment>> _commentCache = {};
