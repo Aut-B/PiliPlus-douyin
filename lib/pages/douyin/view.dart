@@ -336,74 +336,91 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   }
 
   /// 旧版「从链接导入」只写了占位文案，元数据是空的。列表加载后串行、
-  /// 限量地回视频页补一次标题 / 作者 / 封面 / 时长，失败就跳过。
+  /// 限量地回视频页补一次标题 / 作者 / 时长，失败就跳过。
   /// 不阻塞 UI，也不和播放抢同一条视频的解析。
   static const int _metaBackfillLimit = 8;
   bool _metaBackfilling = false;
+  bool _metaBackfillPending = false;
 
-  /// 详情里也拿不到封面的条目，本次会话不再反复解析（每次都要开一个
+  /// 详情里也补不到元数据的条目，本次会话不再反复解析（每次都要开一个
   /// 离屏网页，6S 上很贵）。
   final Set<String> _metaMisses = <String>{};
 
+  /// 只要标题 / 作者还空着就值得补一次；不再要求 `videoId` 非空——
+  /// 详情页 URL 认的是 aweme / item id（[ShortVideo.id]），不是 `play_addr.uri`。
+  ///
+  /// 封面**不在这里补**：原生 resolve 返回的 cover 分不出是小图还是
+  /// `origin_cover` / `dynamic_cover` 回退（同一 CDN、同一种变换串），写进收藏
+  /// 就违反「绝不存原图/大图」。封面只由同步链路从详情响应里的 `video.cover`
+  /// 取（见 [ShortVideoParser._coverUrl] 与下面的 `fillKeys`）。
   static bool _needsMeta(ShortVideo video) =>
-      video.videoId.isNotEmpty &&
-      (video.desc.trim().isEmpty ||
-          video.desc.trim() == '分享链接添加的视频' ||
-          video.author.trim().isEmpty ||
-          video.cover.trim().isEmpty);
+      video.desc.trim().isEmpty ||
+      video.desc.trim() == '分享链接添加的视频' ||
+      video.author.trim().isEmpty;
 
   Future<void> _backfillMeta() async {
-    if (_metaBackfilling) return;
-    final targets = _videos
-        .where((e) => _needsMeta(e) && !_metaMisses.contains(e.key))
-        .take(_metaBackfillLimit)
-        .toList(growable: false);
-    if (targets.isEmpty) return;
+    // 同步过程中会连续 ingest 多段响应，_reload 也可能重入；忙时记一笔，
+    // 等当前这轮跑完再补一轮，别把新条目直接丢掉。
+    if (_metaBackfilling) {
+      _metaBackfillPending = true;
+      return;
+    }
     _metaBackfilling = true;
     try {
-      for (final target in targets) {
-        if (!mounted) return;
-        final key = target.key;
-        if (!_videos.any((e) => e.key == key && _needsMeta(e))) continue;
-        final resolved = await ShortVideoWeb.resolvePlayUrl(
-          platformId: target.platform,
-          videoId: target.videoId,
-          userAgent: platform.mobileUserAgent,
-          force: true,
-        );
-        if (!mounted) return;
-        if (resolved == null) continue;
-        final index = _videos.indexWhere((e) => e.key == key);
-        if (index < 0) continue;
-        final current = _videos[index];
-        final title = resolved.title.trim();
-        final author = resolved.author.trim();
-        final cover = ShortVideo.thumbnailCover(resolved.cover);
-        final durationMs = resolved.durationMs;
-        // 一个字段都没补到就别写回，省得反复解析。
-        if (title.isEmpty &&
-            author.isEmpty &&
-            cover.isEmpty &&
-            durationMs <= 0) {
-          _metaMisses.add(key);
-          continue;
-        }
-        final updated = current.copyWith(
-          desc: title.isEmpty || title == current.desc ? null : title,
-          author: author.isEmpty ? null : author,
-          cover: cover.isEmpty ? null : cover,
-          durationMs: durationMs > 0 ? durationMs : null,
-        );
-        setState(() => _videos[index] = updated);
-        ShortVideoRepo.save(platform, _videos);
-        if (cover.isEmpty) {
-          _metaMisses.add(key);
-        } else {
-          _metaMisses.remove(key);
-        }
-      }
+      do {
+        _metaBackfillPending = false;
+        await _backfillMetaRound();
+      } while (_metaBackfillPending && mounted);
     } finally {
       _metaBackfilling = false;
+    }
+  }
+
+  /// 每轮最多补 [_metaBackfillLimit] 条；刚同步下来的条目优先。
+  Future<void> _backfillMetaRound() async {
+    final targets = _videos
+        .where((e) => _needsMeta(e) && !_metaMisses.contains(e.key))
+        .toList(growable: false)
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    for (final target in targets.take(_metaBackfillLimit)) {
+      if (!mounted) return;
+      final key = target.key;
+      if (!_videos.any((e) => e.key == key && _needsMeta(e))) continue;
+      // 补元数据走两条 id：detailId 是 aweme / item id，iOS 原生详情页认它；
+      // videoId 是 play_addr.uri，Android 的 Dart 兜底拼 aweme/v1/play 认它。
+      // 两个都传，原生优先用 detailId，兜底仍用 videoId，互不顶替。
+      final resolved = await ShortVideoWeb.resolvePlayUrl(
+        platformId: target.platform,
+        videoId: target.videoId,
+        detailId: target.id,
+        userAgent: platform.mobileUserAgent,
+        force: true,
+      );
+      if (!mounted) return;
+      if (resolved == null) continue;
+      final index = _videos.indexWhere((e) => e.key == key);
+      if (index < 0) continue;
+      final current = _videos[index];
+      final title = resolved.title.trim();
+      final author = resolved.author.trim();
+      final durationMs = resolved.durationMs;
+      // 封面不写：原生 resolve 的 cover 可能来自 `origin_cover` / `dynamic_cover`
+      // 回退，是原图和动图，按「绝不存原图」一律不落库。封面只由同步链路从
+      // 详情响应的 `video.cover` 取（`fillKeys` 那条）。
+      final desc = title.isEmpty || title == current.desc ? null : title;
+      final by = author.isEmpty || author == current.author ? null : author;
+      final ms = durationMs > 0 && durationMs != current.durationMs
+          ? durationMs
+          : null;
+      // 一个字段都没变就记一笔，别每轮都重开一次离屏网页（6S 上很贵）。
+      if (desc == null && by == null && ms == null) {
+        _metaMisses.add(key);
+        continue;
+      }
+      final updated = current.copyWith(desc: desc, author: by, durationMs: ms);
+      setState(() => _videos[index] = updated);
+      ShortVideoRepo.save(platform, _videos);
+      _metaMisses.remove(key);
     }
   }
 
@@ -474,6 +491,8 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
           _webLoggedOut = true;
         } else if (text.contains('已登录') || text.contains('登录成功')) {
           _webLoggedOut = false;
+          // 登录前详情解析失败进过 _metaMisses；登录后要允许重新补一次元数据。
+          _metaMisses.clear();
         }
       });
     };
@@ -551,20 +570,37 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     _rawCount++;
     // 命中的条目连字段都不解析；墓碑里的 key 也跳过，遵守「本地为准」，
     // 不会被平台重新抓回来。
+    // 只让还缺封面的条目再解析一次：收藏列表先到时先入库，后面详情响应
+    // 带回来的缩略图从这里补上。
+    final fillKeys = <String>{
+      for (final video in _videos)
+        if (video.cover.trim().isEmpty) video.key,
+    };
     final result = ShortVideoParser.parseIncremental(
       body,
       platform,
       knownKeys: _knownKeys,
+      fillKeys: fillKeys,
     );
     final added = <ShortVideo>[
       for (final video in result.videos)
         if (_knownKeys.add(video.key)) video,
     ];
+    var updated = 0;
+    for (final update in result.updates) {
+      final index = _videos.indexWhere((e) => e.key == update.key);
+      if (index < 0) continue;
+      final current = _videos[index];
+      if (current.cover.trim().isNotEmpty || update.cover.isEmpty) continue;
+      _videos[index] = current.copyWith(cover: update.cover);
+      updated++;
+    }
     debugPrint(
       '[fav-sync] capture#$_rawCount new=${added.length} '
-      'skipped=${result.skipped} deleted=0 parsed=${result.parsed}',
+      'cover=$updated skipped=${result.skipped} '
+      'deleted=0 parsed=${result.parsed}',
     );
-    if (added.isEmpty) {
+    if (added.isEmpty && updated == 0) {
       if (mounted && result.parsed == 0) {
         setState(
           () => _status =
@@ -578,11 +614,15 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     _videos.addAll(added);
     ShortVideoRepo.save(platform, _videos);
     if (mounted && wasEmpty) _resetBarOffsets();
-    ShortVideoAutoCache.schedule();
+    if (added.isNotEmpty) ShortVideoAutoCache.schedule();
     if (mounted) {
+      final parts = <String>[
+        if (added.isNotEmpty) '新增 ${added.length} 条',
+        if (updated > 0) '补封面 $updated 条',
+      ];
       setState(
         () => _status =
-            '新增 ${added.length} 条，跳过 ${result.skipped} 条，'
+            '${parts.join('，')}，跳过 ${result.skipped} 条，'
             '本地 ${_videos.length} 条',
       );
     }

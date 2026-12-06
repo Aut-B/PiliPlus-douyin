@@ -315,9 +315,18 @@ class ShortVideo {
   /// 平台的 `cover` 字段本身就是生成好的小图；`origin_cover` / `dynamic_cover`
   /// 是原图和动图，6S 空间有限，一律不落库。不是 http(s) 地址（例如 `data:`
   /// 内联大图）也直接丢掉——宁可显示占位图，也不把大图写进收藏缓存。
+  ///
+  /// 这里只做格式校验：URL 里看不出 `cover` 还是 `origin_cover`（同一 CDN、
+  /// 同一种变换串），所以「不存原图」不能靠在这里猜标记，而是靠调用点只把
+  /// 解析链路的 `video.cover` 传进来——原生 resolve 的 cover 有可能来自
+  /// `origin_cover` / `dynamic_cover` 回退，一律不写库（见 view.dart 的
+  /// `_backfillMetaRound`）。
   static String thumbnailCover(String raw) {
-    final url = raw.trim();
+    var url = raw.trim();
     if (url.isEmpty) return '';
+    // 有的接口给的是协议相对地址（//host/...）；补上 https 才能交给
+    // Image.network 加载，也避免把能用的缩略图当成空值丢掉。
+    if (url.startsWith('//')) url = 'https:$url';
     final lower = url.toLowerCase();
     if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
       return '';
@@ -446,11 +455,19 @@ class ShortVideoResolved {
 class ShortVideoParseResult {
   const ShortVideoParseResult({
     this.videos = const [],
+    this.updates = const [],
     this.skipped = 0,
     this.parsed = 0,
   });
 
   final List<ShortVideo> videos;
+
+  /// 已存在、但本次响应里带回了新字段（主要是封面）的条目。
+  ///
+  /// 直接同步先拿到收藏列表、随后才收到详情响应时，详情里的封面不能因为
+  /// key 已存在就被整条跳过。
+  final List<ShortVideo> updates;
+
   final int skipped;
   final int parsed;
 
@@ -498,6 +515,7 @@ abstract final class ShortVideoParser {
     String body,
     ShortVideoPlatform platform, {
     required Set<String> knownKeys,
+    Set<String> fillKeys = const {},
   }) {
     if (body.length < 40) return const ShortVideoParseResult();
     if (!platform.markers.any(body.contains)) {
@@ -508,7 +526,9 @@ abstract final class ShortVideoParser {
       if (decoded is! Map) return const ShortVideoParseResult();
       final items = _itemMaps(decoded.cast<String, dynamic>());
       final videos = <ShortVideo>[];
+      final updates = <ShortVideo>[];
       final seen = <String>{};
+      final filled = <String>{};
       var skipped = 0;
       var parsed = 0;
       for (final item in items) {
@@ -518,16 +538,34 @@ abstract final class ShortVideoParser {
           continue;
         }
         final key = '${platform.id}:$id';
-        if (knownKeys.contains(key) || !seen.add(key)) {
-          skipped++;
+        if (!knownKeys.contains(key)) {
+          // 新增条目照旧：同一段响应里重复出现只算一次。
+          if (!seen.add(key)) {
+            skipped++;
+            continue;
+          }
+          parsed++;
+          final video = _fromItem(item, platform);
+          if (video != null) videos.add(video);
           continue;
         }
-        parsed++;
-        final video = _fromItem(item, platform);
-        if (video != null) videos.add(video);
+        // 已知但还缺封面：允许再解析一次，从详情响应里把封面补回来。
+        // 只有真正拿到封面才标记 key，否则同一响应里后面带封面的详情会被
+        // 前面无封面的条目挡住；每个 key 最多回传一条 update。
+        if (fillKeys.contains(key) && !filled.contains(key)) {
+          parsed++;
+          final video = _fromItem(item, platform);
+          if (video != null && video.cover.isNotEmpty) {
+            updates.add(video);
+            filled.add(key);
+          }
+          continue;
+        }
+        skipped++;
       }
       return ShortVideoParseResult(
         videos: videos,
+        updates: updates,
         skipped: skipped,
         parsed: parsed,
       );
@@ -555,6 +593,19 @@ abstract final class ShortVideoParser {
     for (final key in const ['aweme_detail', 'itemStruct', 'itemInfo']) {
       final detail = root[key];
       if (detail is Map) return [detail.cast<String, dynamic>()];
+    }
+    // 少数接口把列表再包一层 data。
+    final data = root['data'];
+    if (data is List) {
+      final items = data
+          .whereType<Map>()
+          .map((e) => e.cast<String, dynamic>())
+          .toList();
+      if (items.isNotEmpty) return items;
+    }
+    if (data is Map) {
+      final nested = _itemMaps(data.cast<String, dynamic>());
+      if (nested.isNotEmpty) return nested;
     }
     return const [];
   }
@@ -594,13 +645,19 @@ abstract final class ShortVideoParser {
         ]);
         videoId = _uri(videoMap);
         durationMs = _int(videoMap['duration']) ?? 0;
-        cover = _coverUrl(videoMap, const ['cover', 'coverUrl']) ?? '';
+        cover =
+            _coverUrl(videoMap, const ['cover', 'coverUrl', 'cover_url']) ??
+            _coverUrl(source, const ['cover', 'coverUrl', 'cover_url']) ??
+            '';
       case ShortVideoPlatform.tiktok:
         playUrl = _tiktokPlayUrl(videoMap);
         videoId = _string(videoMap['id']) ?? _string(videoMap['videoID']) ?? '';
         // TikTok 的 duration 是秒。
         durationMs = (_int(videoMap['duration']) ?? 0) * 1000;
-        cover = _coverUrl(videoMap, const ['cover', 'coverUrl']) ?? '';
+        cover =
+            _coverUrl(videoMap, const ['cover', 'coverUrl', 'cover_url']) ??
+            _coverUrl(source, const ['cover', 'coverUrl', 'cover_url']) ??
+            '';
     }
 
     if (playUrl == null || playUrl.isEmpty) return null;

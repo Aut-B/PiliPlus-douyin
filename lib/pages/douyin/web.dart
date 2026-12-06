@@ -283,6 +283,7 @@ abstract final class ShortVideoWeb {
   static Future<ShortVideoResolved?> resolvePlayUrl({
     required String platformId,
     required String videoId,
+    String? detailId,
     required String userAgent,
     bool force = false,
     bool ensureLogin = false,
@@ -290,6 +291,7 @@ abstract final class ShortVideoWeb {
     return _resolvePlayUrl(
       platformId: platformId,
       videoId: videoId,
+      detailId: detailId,
       userAgent: userAgent,
       force: force,
       ensureLogin: ensureLogin,
@@ -301,18 +303,27 @@ abstract final class ShortVideoWeb {
   static Future<ShortVideoResolved?> _resolvePlayUrl({
     required String platformId,
     required String videoId,
+    String? detailId,
     required String userAgent,
     required bool force,
     required bool ensureLogin,
     required bool retried,
   }) async {
     lastPlayUrlError = '';
-    if (videoId.isEmpty) {
+    // 两条 id 语义不同，不能互相顶替：
+    // - videoId 是 play_addr.uri，Dart 兜底拼 `aweme/v1/play/?video_id=` 用它；
+    // - detailId 是 aweme / item id，iOS 原生详情页地址用它。
+    // 只补元数据时 detailId 非空即可（此时没有 videoId，Dart 兜底拼不出地址，
+    // 但原生通道能拿回标题/作者）。
+    final nativeId = (detailId != null && detailId.isNotEmpty)
+        ? detailId
+        : videoId;
+    if (videoId.isEmpty && nativeId.isEmpty) {
       lastPlayUrlError = 'notfound';
       return null;
     }
     final platform = ShortVideoPlatform.fromId(platformId);
-    final cacheKey = '$platformId:$videoId';
+    final cacheKey = '$platformId:${videoId.isNotEmpty ? videoId : nativeId}';
     final at = _playUrlAt[cacheKey];
     if (!force &&
         at != null &&
@@ -330,7 +341,8 @@ abstract final class ShortVideoWeb {
     try {
       final raw = await _channel.invokeMethod<dynamic>('resolvePlayUrl', {
         'platform': platformId,
-        'videoId': videoId,
+        // 原生详情页认 aweme / item id（detailId），不是 play_addr.uri。
+        'videoId': nativeId,
         'userAgent': userAgent,
       });
       ShortVideoResolved? resolved;
@@ -344,6 +356,13 @@ abstract final class ShortVideoWeb {
             author: _metaText(raw['author']),
             // 原生详情也会先给 `cover`（小图）；这里再兜一层，别让
             // `data:` 之类的大图进入收藏缓存。
+            //
+            // 注意：原生在 `video.cover` 缺失时会回退到 `origin_cover` /
+            // `dynamic_cover`（ios/Runner/ShortVideoNative.swift:2357-2361），
+            // 返回的只有一条 URL，Dart 侧分不出出处（同一 CDN、同一种变换串）。
+            // 因此「补封面」链路不采信这里的 cover，只认解析链路的
+            // `video.cover`（见 view.dart `_backfillMetaRound`）。这里保留原样
+            // 只为「粘贴链接导入」那条老路径的既有行为不变。
             cover: ShortVideo.thumbnailCover(_metaText(raw['cover'])),
             durationMs: _metaInt(raw['durationMs']),
             // 原生能给出 CDN 的过期时间就带上；给不出就 0，再由下面从
@@ -379,6 +398,7 @@ abstract final class ShortVideoWeb {
               final again = await _resolvePlayUrl(
                 platformId: platformId,
                 videoId: videoId,
+                detailId: detailId,
                 userAgent: userAgent,
                 force: true,
                 ensureLogin: false,
@@ -439,6 +459,10 @@ abstract final class ShortVideoWeb {
   }) async {
     final platform = ShortVideoPlatform.fromId(platformId);
     if (platform == null) return null;
+    // 兜底只会拼 `aweme/v1/play/?video_id=`，认的是 play_addr.uri。
+    // 只补元数据（只有 detailId、没有 videoId）时这里拼不出可用地址，
+    // 直接返回 null，别拿 aweme id 去拼一条注定 400 的 URL。
+    if (videoId.isEmpty) return null;
     final ua = platform == ShortVideoPlatform.tiktok
         ? tiktokAppUserAgent
         : platform.userAgent;
