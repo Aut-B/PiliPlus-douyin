@@ -134,6 +134,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   /// 退后台导致的自动暂停不能当作手动暂停，否则会拆掉刚发起的画中画请求。
   bool _pipInBackground = false;
 
+  /// 最近一次是否处于播放态。按 Home 时播放器可能先被自动暂停，
+  /// 生命周期回调晚到时仍要按「刚才在播」放行一次启动请求。
+  bool _pipWasPlaying = false;
+
   bool get isFullScreen =>
       videoDetailController.plPlayerController.isFullScreen.value;
 
@@ -204,9 +208,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
       // 又因为 possible/帧回调把画中画弹出来。
       final cancelPendingPip = _pipStartRequested && !IOSPipHelper.isActive;
       _pipStartRequested = false;
-      if (cancelPendingPip && _pipAutoArmed) {
-        _pipAutoArmed = false;
-        IOSPipHelper.disableAutoEnter();
+      if (cancelPendingPip) {
+        _disarmPipAutoEnter();
       }
       if (!ctr.showDanmaku) {
         introController.startTimer();
@@ -238,20 +241,34 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
   /// 播放中武装自动画中画：原生先拿到纹理与播放状态，按 Home 才能起小窗。
   void _armPipAutoEnter() {
-    if (_pipAutoArmed || !_pipAutoEnterAvailable) return;
+    if (!_pipAutoEnterAvailable) return;
+    if (_pipAutoArmed) {
+      // 控制器在 playing 事件里发现当前路由不是播放页时，会直接拆掉原生
+      // 会话；页面标志必须跟着复位，否则这里会一直提前返回，之后按 Home
+      // 再也武装不上（C57 回归）。
+      if (IOSPipHelper.isAutoEnterArmed) return;
+      _pipAutoArmed = false;
+      _pipStartRequested = false;
+      // 原生会话是被控制器暂停/切集拆掉的，旧播放快照已经过期，不能拿它
+      // 在切集后误放行一次画中画启动。
+      _pipWasPlaying = false;
+    }
     final ctr = plPlayerController;
     if (ctr == null ||
-        !ctr.playerStatus.isPlaying ||
+        (!ctr.playerStatus.isPlaying &&
+            !(_pipInBackground && _pipWasPlaying)) ||
         ctr.videoController?.id.value == null) {
       return;
     }
     _pipAutoArmed = true;
     _pipStartRequested = false;
+    _pipWasPlaying = true;
     ctr.enterPip(autoEnter: true);
   }
 
   /// 暂停、离开播放页或切集时收起武装，避免之后回首页误弹。
   void _disarmPipAutoEnter() {
+    _pipWasPlaying = false;
     if (!_pipAutoArmed) return;
     _pipAutoArmed = false;
     _pipStartRequested = false;
@@ -270,7 +287,13 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
       return;
     }
     final ctr = plPlayerController;
-    if (ctr == null || !ctr.playerStatus.isPlaying) return;
+    // 按 Home 时播放器可能先被自动暂停，播放状态已经翻成 false；
+    // 用退后台前的播放快照兜底，避免这一帧的启动请求被丢掉。
+    if (ctr == null ||
+        (!ctr.playerStatus.isPlaying &&
+            !(_pipInBackground && _pipWasPlaying))) {
+      return;
+    }
     _pipStartRequested = true;
     IOSPipHelper.requestStart();
   }
@@ -295,6 +318,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   Future<void> playerListener(PlayerStatus status) async {
     final isPlaying = status.isPlaying;
     if (isPlaying) {
+      _pipWasPlaying = true;
       _armPipAutoEnter();
     } else if (!_pipInBackground &&
         !_pipStartRequested &&

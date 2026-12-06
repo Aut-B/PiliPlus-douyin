@@ -19,6 +19,10 @@ abstract final class IOSPipHelper {
 
   static bool _autoEnter = false;
 
+  /// 原生会话是否仍处于「武装」状态。页面据此识别原生会话被控制器
+  /// 拆掉后残留的本地标志，避免之后按 Home 永远不再重新武装。
+  static bool get isAutoEnterArmed => _autoEnter;
+
   /// 自动画中画真正进入时回调，只用于 Dart 侧写诊断日志。
   static void Function()? onAutoEnter;
 
