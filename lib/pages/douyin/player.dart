@@ -1829,8 +1829,15 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 当前条目实际应该请求的 hwdec。
   ///
   /// 只有「这一条已经回滚过」时才用 auto-copy；其余一律直通 auto。
+  ///
+  /// 但回滚只对低内存机型有意义：`auto-copy` 是 videotoolbox-copy，每帧要在
+  /// GPU↔CPU 之间拷一遍，比直通 `auto` 更慢。6S 上直通解不出画面时它是必要的
+  /// 保底，但在 15PM 这种性能充足的机器上纯属自伤——用户实测 15PM 画中画
+  /// 明显掉帧，就是被这条「按条目记录、不分设备」的回退拖进了 copy 路径。
+  /// 现在高配机永远走直通 auto。
   String _effectiveHwdecFor(String key) {
     if (key.isEmpty) return _hwdec;
+    if (!ShortVideoPerf.lowMemory) return _hwdec;
     return _hwdecFallbackKeys.contains(key) ? _hwdecFallback : _hwdec;
   }
 
@@ -2475,6 +2482,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     // 免得留下一条「并未真正发生」的回滚日志、还把该条永久降级。
     if (!_player.canReleaseSolo) return false;
     if (index < 0 || index >= _queue.length || index != _index) return false;
+    // 高配机不做 copy 回退：auto-copy 每帧 GPU↔CPU 拷贝，在 15PM 上是纯亏。
+    // 真解不出画面时交给 mpv 自己的 auto-safe（软解兜底），不再逐帧拷贝。
+    // 用户实测 15PM 画中画明显掉帧，这条就是嫌疑之一。
+    if (!ShortVideoPerf.lowMemory) return false;
     final key = _queue[index].key;
     if (key.isEmpty) return false;
     final from = _effectiveHwdecFor(key);
@@ -2894,10 +2905,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 算下一条要预热谁的 key，与播完自动下一项走同一套 [_nextIndex]。
   String _prefetchTargetKey() {
     if (_queue.length <= 1) return '';
+    if (_shuffle && !_shuffleRestored) return '';
     // 历史读完之前不提前发牌：提前发牌会把上次播过的条目又放进来。
     // 读完（或队列换过、旧历史作废）后牌堆空了就补一轮，保证一轮末尾
     // 仍能预取出下一条。
-    if (_shuffle && _deck.isEmpty && _shuffleRestored) _refillDeck();
+    if (_shuffle && _deck.isEmpty) _refillDeck();
     final index = _nextIndex(auto: true, consumeDeck: false);
     if (index == null || index == _index) return '';
     return _queue[index].key;
@@ -3011,8 +3023,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     }
     // 历史读回来之前牌堆是空的，首条播完后拿不到预取目标。恢复完就按
     // 同一套牌堆发一次牌，并提前解析下一条；仍然只保留 1 条预取。
-    if (_shuffle && _deck.isEmpty && _queue.length > 1) {
-      _refillDeck();
+    if (_shuffle && _queue.length > 1) {
+      if (_deck.isEmpty) _refillDeck();
       _prefetchNext();
     }
   }
