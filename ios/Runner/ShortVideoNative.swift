@@ -88,6 +88,28 @@ final class ShortVideoWebViewPlugin: NSObject, FlutterPlugin {
         }
         DispatchQueue.main.async { result(list) }
       }
+    case "hasSession":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let domain = args["domain"] as? String ?? ""
+      ShortVideoCookies.hasSession(for: domain) { loggedIn in
+        result(loggedIn)
+      }
+    case "refreshSession":
+      let args = call.arguments as? [String: Any] ?? [:]
+      let domain = args["domain"] as? String ?? ""
+      let rawURL = args["url"] as? String ?? ""
+      let userAgent = args["userAgent"] as? String ?? ""
+      guard let url = URL(string: rawURL) else {
+        result(false)
+        return
+      }
+      ShortVideoSessionRefresher(
+        domain: domain,
+        url: url,
+        userAgent: userAgent
+      ) { loggedIn in
+        result(loggedIn)
+      }.start()
     case "deviceMemory":
       // 设备物理内存（字节）。Dart 侧据此决定短视频走不走「低内存」那套策略
       // （串行下载、缓存上限更小、解码缓冲压到最低）——6S 这类 2GB 机器顶不住。
@@ -474,17 +496,33 @@ final class ShortVideoWebViewController: UIViewController {
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
     stopTimer()
-    if !didNotifyClose {
-      didNotifyClose = true
-      emit("closed", nil)
-    }
+    // 登录弹窗以 fullScreen present 时，本页也会收到 viewDidDisappear，但页面
+    // 只是被盖住，并没有关闭。只有主网页自身（或所在导航控制器）真的在
+    // dismiss 时才通知 closed，否则 didNotifyClose 会提前置位，用户关掉主网页
+    // 后 Dart 再也收不到 closed，登录完成后的自动重试就失效了。
+    guard presentedViewController == nil else { return }
+    let navDismissing = navigationController?.isBeingDismissed ?? false
+    guard isBeingDismissed || navDismissing else { return }
+    notifyClosed()
+  }
+
+  /// 主网页真正关闭时只发一次 closed；present / dismiss 登录弹窗都不算。
+  private func notifyClosed() {
+    guard !didNotifyClose else { return }
+    didNotifyClose = true
+    emit("closed", nil)
   }
 
   // MARK: - Actions
 
   @objc func closeSelf() {
     stopTimer()
-    dismiss(animated: true)
+    // dismiss 完成后兜底判断一次：viewDidDisappear 的 isBeingDismissed 时序
+    // 在部分系统版本上可能已复位；窗口已摘掉才说明主网页真的关了。
+    dismiss(animated: true) { [weak self] in
+      guard let self, self.view.window == nil else { return }
+      self.notifyClosed()
+    }
   }
 
   @objc private func reloadFavorites() {
@@ -1319,6 +1357,100 @@ enum ShortVideoCookies {
   }
 }
 
+/// 离屏加载一次站点首页，让 WKWebView 的 cookie 罐续期。
+///
+/// 只读 cookie 不会触发站点重新下发会话；解析失败时用它把登录态刷新一次，
+/// 再回视频页重试。自持有到回调完成，避免离屏 webView 提前释放。
+final class ShortVideoSessionRefresher: NSObject, WKNavigationDelegate {
+  private let domain: String
+  private let url: URL
+  private let userAgent: String
+  private let completion: (Bool) -> Void
+  private var webView: WKWebView?
+  private var timer: Timer?
+  private var finished = false
+  private var keepAlive: ShortVideoSessionRefresher?
+
+  init(
+    domain: String,
+    url: URL,
+    userAgent: String,
+    completion: @escaping (Bool) -> Void
+  ) {
+    self.domain = domain
+    self.url = url
+    self.userAgent = userAgent
+    self.completion = completion
+    super.init()
+  }
+
+  func start() {
+    keepAlive = self
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .default()
+    let web = WKWebView(frame: .zero, configuration: config)
+    if !userAgent.isEmpty {
+      web.customUserAgent = userAgent
+    }
+    web.navigationDelegate = self
+    webView = web
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 8
+    if !userAgent.isEmpty {
+      request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+    }
+    web.load(request)
+    let ticker = Timer(timeInterval: 8, repeats: false) { [weak self] _ in
+      self?.finish()
+    }
+    RunLoop.main.add(ticker, forMode: .common)
+    timer = ticker
+  }
+
+  private func finish(after delay: TimeInterval = 0) {
+    guard !finished else { return }
+    finished = true
+    timer?.invalidate()
+    timer = nil
+    webView?.stopLoading()
+    webView?.navigationDelegate = nil
+    webView = nil
+    let done = { [weak self] in
+      guard let self else { return }
+      ShortVideoCookies.hasSession(for: self.domain) { loggedIn in
+        self.completion(loggedIn)
+        self.keepAlive = nil
+      }
+    }
+    if delay > 0 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: done)
+    } else {
+      done()
+    }
+  }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    // 给站点一点时间把 Set-Cookie 写进 WKHTTPCookieStore。
+    finish(after: 0.6)
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    didFailProvisionalNavigation navigation: WKNavigation!,
+    withError error: Error
+  ) {
+    finish()
+  }
+
+  func webView(
+    _ webView: WKWebView,
+    didFail navigation: WKNavigation!,
+    withError error: Error
+  ) {
+    finish()
+  }
+}
+
 /// 用 URLSession 把一条视频整段下下来。
 ///
 /// 不用 Dart 的 HttpClient：它的 cookie 罐是独立的，TikTok 的 CDN 会按网页
@@ -1568,10 +1700,12 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   private let videoId: String
   private let platform: String
   private let userAgent: String
-  /// url 为空时 reason 会区分 network / login / notfound，Dart 侧据此给不同提示。
+  /// url 为空时 reason 会区分 network / login / blocked / empty / notfound，
+  /// Dart 侧据此给不同提示。
   private let completion: (String?, String, ShortVideoPlayMeta) -> Void
   private var meta = ShortVideoPlayMeta()
   private var webView: WKWebView?
+  private var prefetchSession: URLSession?
   private var timer: Timer?
   private var ticks = 0
   private var candidate = 0
@@ -1579,6 +1713,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   private var networkError = false
   private var pageLoaded = false
   private var loginDetected = false
+  private var blockedDetected = false
   /// TikTok 页解析失败后的重试次数（最多 2 次）。
   private var retries = 0
   /// `play_addr.uri` 拼出来的官方播放接口（302 到 mp4），直链找不到时兜底。
@@ -1645,19 +1780,39 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       startWebView()
       return
     }
+    let ua = ShortVideoPlayResolver.mobileUA
+    // 必须带网页会话 cookie：已登录用户如果拿空罐去预取，TikTok 会落到
+    // 登录墙 / 风控页，解析失败后又被误判成「需要登录」。
+    ShortVideoCookies.header(for: "tiktok.com") { [self] cookie in
+      DispatchQueue.main.async {
+        guard !self.finished else { return }
+        self.prefetch(url: url, ua: ua, cookie: cookie)
+      }
+    }
+  }
+
+  private func prefetch(url: URL, ua: String, cookie: String) {
     // 只服务 TikTok（start() 里抖音直接走 WKWebView）：移动 Safari UA 只需
     // 下载约 150KB（桌面 UA 约 410KB），playAddr / desc / nickname / cover /
     // duration 一样齐全。
-    let ua = ShortVideoPlayResolver.mobileUA
     let startedAt = Date()
     var request = URLRequest(url: url)
     request.timeoutInterval = 8
     request.setValue(ua, forHTTPHeaderField: "User-Agent")
     request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
     request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+    if !cookie.isEmpty {
+      request.setValue(cookie, forHTTPHeaderField: "Cookie")
+    }
+    // 关掉 URLSession 自己的 cookie 罐，避免它用空罐覆盖显式 Cookie 头。
+    let config = URLSessionConfiguration.ephemeral
+    config.httpShouldSetCookies = false
+    config.httpCookieStorage = nil
+    let session = URLSession(configuration: config)
+    prefetchSession = session
     // 必须强引用 self：prefetch 阶段还没有 webView 持有 resolver，
     // 弱引用会让对象在请求返回前就释放掉。
-    let task = URLSession.shared.dataTask(with: request) { [self] data, _, _ in
+    let task = session.dataTask(with: request) { [self] data, _, _ in
       var picked: (url: String, source: String)?
       var foundMeta = ShortVideoPlayMeta()
       if let data = data, data.count > 1024, data.count < 4_000_000,
@@ -1671,6 +1826,8 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       let bytes = data?.count ?? 0
       let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
       DispatchQueue.main.async {
+        self.prefetchSession?.finishTasksAndInvalidate()
+        self.prefetchSession = nil
         guard !self.finished else { return }
         self.traceResolve(
           source: "prefetch",
@@ -1863,20 +2020,20 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       let pageBytes = text.utf8.count
       let pickedURI = ShortVideoPlayResolver.pickPlayURI(text)
       let lower = text.lowercased()
-      // 排查发现：整段网页文本里只要出现 "passport"，就被判成登录墙——
-      // 抖音/TikTok 分享页内嵌的 passport 脚本与配置到处都是，已登录也会
-      // 落到「需要登录网页后才能解析」。这里只认真实登录/验证墙特征，
-      // 不再用裸 "passport" 这种整页级子串。
-      let login = lower.contains("captcha")
+      // 风控 / 验证页和登录墙是两回事：captcha、verify、访问频繁说明平台
+      // 拦了这次请求，不是用户没登录。混在一起会让已登录用户一直看到
+      // 「需要登录网页」。
+      let blocked = lower.contains("captcha")
         || lower.contains("verify-center")
         || lower.contains("verify_center")
-        || lower.contains("passport/web/login")
-        || lower.contains("passport/login")
         || lower.contains("安全验证")
         || lower.contains("访问频繁")
         || lower.contains("访问过于频繁")
-        || lower.contains("登录后查看")
+      // 登录墙只认明确的文案；passport 路由在分享页脚本里到处都是，
+      // 真正的登录跳转交给 didFinish 按 URL / 标题判断。
+      let login = lower.contains("登录后查看")
         || lower.contains("登录后才能")
+        || lower.contains("请先登录")
       PipTrace.setPhase("idle")
       DispatchQueue.main.async {
         guard !self.finished else { return }
@@ -1908,14 +2065,16 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
           }
         }
         if login { self.loginDetected = true }
+        if blocked { self.blockedDetected = true }
       }
     }
   }
 
   private func failureReason() -> String {
     if loginDetected { return "login" }
+    if blockedDetected { return "blocked" }
     if !pageLoaded { return networkError ? "network" : "notfound" }
-    return "notfound"
+    return "empty"
   }
 
   private func finish(_ url: String?, reason: String = "") {
@@ -1955,16 +2114,28 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       let lines = text.split(separator: "\n", maxSplits: 1).map(String.init)
       let href = (lines.first ?? "").lowercased()
       let title = (lines.count > 1 ? lines[1] : "").lowercased()
-      let wallHref = href.contains("/login")
-        || href.contains("passport/web/login")
-        || href.contains("verify-center")
-        || href.contains("captcha")
-      let wallTitle = title.contains("登录")
+      // 只看 URL 的 host / path，别让 query 里的 redirect_uri 命中登录墙。
+      let parsed = URL(string: href)
+      let host = (parsed?.host ?? "").lowercased()
+      let path = (parsed?.path ?? "").lowercased()
+      let loginHref = path == "/login"
+        || path.hasPrefix("/login/")
+        || path.contains("/passport/web/login")
+        || host.contains("passport")
+        || host.hasPrefix("sso.")
+      let blockedHref = path.contains("verify")
+        || path.contains("captcha")
+        || host.contains("verify")
+      let loginTitle = title.contains("登录")
         || title.contains("log in")
         || title.contains("sign in")
-        || title.contains("安全验证")
-      if wallHref || wallTitle {
+      let blockedTitle = title.contains("安全验证")
+        || title.contains("访问频繁")
+      if loginHref || loginTitle {
         self.loginDetected = true
+      }
+      if blockedHref || blockedTitle {
+        self.blockedDetected = true
       }
     }
   }

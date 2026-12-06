@@ -126,17 +126,110 @@ abstract final class ShortVideoWeb {
       final header = byName.entries
           .map((e) => '${e.key}=${e.value}')
           .join('; ');
-      _cookieCache[domain] = header;
-      _cookieAt[domain] = DateTime.now();
+      // 空串不能进缓存：用户刚在网页里登录，下一次必须重新读 cookie，
+      // 否则 5 分钟内一直拿着登录前的空值。
+      if (header.isNotEmpty) {
+        _cookieCache[domain] = header;
+        _cookieAt[domain] = DateTime.now();
+      } else {
+        _cookieCache.remove(domain);
+        _cookieAt.remove(domain);
+      }
       return header;
     } catch (_) {
       return '';
     }
   }
 
+  /// 原生网页 cookie 里有没有登录会话。
+  ///
+  /// 返回 `null` 表示当前平台没有原生通道（Android 走纯 Dart 兜底），
+  /// 不能当成「未登录」处理。
+  static Future<bool?> hasSession(String domain) async {
+    if (domain.isEmpty) return null;
+    _ensureHandler();
+    try {
+      return await _channel.invokeMethod<bool>('hasSession', {
+        'domain': domain,
+      });
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 让原生开一个离屏网页，把站点会话 cookie 续一次。
+  ///
+  /// WKWebView 的 cookie 只在真正加载网页时才会被站点重新下发；单纯读
+  /// cookie 罐不会触发续期。返回刷新后是否已有会话，`null` 表示没有原生通道。
+  static Future<bool?> refreshSession({
+    required String domain,
+    required String url,
+    required String userAgent,
+  }) async {
+    if (domain.isEmpty || url.isEmpty) return null;
+    _ensureHandler();
+    try {
+      final refreshed = await _channel.invokeMethod<bool>('refreshSession', {
+        'domain': domain,
+        'url': url,
+        'userAgent': userAgent,
+      });
+      // 不管这次有没有会话，网页加载都可能轮换了 cookie 值：清掉缓存，
+      // 下一次 cookieHeader 直接回原生读新值。
+      _cookieAt.remove(domain);
+      _cookieCache.remove(domain);
+      return refreshed;
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static final Map<String, DateTime> _sessionRefreshAt = {};
+
+  /// 解析前确认会话：只有明确「没有会话」时才让原生续一次。
+  ///
+  /// 同一平台 2 分钟内只续一次：批量补元数据 / 连续粘贴时，未登录用户
+  /// 不会每条都等一遍网页加载。
+  static Future<bool> _refreshSessionIfNeeded(
+    ShortVideoPlatform platform,
+  ) async {
+    final domain = platform.cookieDomainNeedle;
+    final session = await hasSession(domain);
+    if (session != false) return false;
+    final at = _sessionRefreshAt[domain];
+    if (at != null &&
+        DateTime.now().difference(at) < const Duration(minutes: 2)) {
+      return false;
+    }
+    _sessionRefreshAt[domain] = DateTime.now();
+    final refreshed = await refreshSession(
+      domain: domain,
+      url: platform.homeUrl,
+      userAgent: platform.userAgent,
+    );
+    // 只有真的续出会话才算「已刷新」；否则让解析失败后再纠错一次，
+    // 避免 cookie 写入稍慢时白白跳过重试。
+    return refreshed == true;
+  }
+
+  /// 只丢掉某个站点的 cookie 缓存（含会话续期节流）。
+  ///
+  /// 网页登录回来 / 关掉网页时用：不连带清掉直链和评论缓存。
+  static void clearCookieCacheFor(String domain) {
+    if (domain.isEmpty) return;
+    _cookieCache.remove(domain);
+    _cookieAt.remove(domain);
+    _sessionRefreshAt.remove(domain);
+  }
+
   static void clearCookieCache() {
     _cookieCache.clear();
     _cookieAt.clear();
+    _sessionRefreshAt.clear();
     _playUrlCache.clear();
     _playUrlAt.clear();
     _commentCache.clear();
@@ -159,7 +252,8 @@ abstract final class ShortVideoWeb {
   static final Map<String, DateTime> _playUrlAt = {};
 
   /// 最近一次直链解析失败的原因：
-  /// `network`（网络）/ `login`（需要登录）/ `notfound`（解析不到）。
+  /// `network`（网络）/ `login`（需要登录）/ `blocked`（风控或验证）/
+  /// `empty`（页面正常但没有可播地址）/ `notfound`（解析不到）。
   static String lastPlayUrlError = '';
 
   /// 让原生这边开一个离屏网页，把一条视频的新直链重新解析出来。
@@ -174,12 +268,33 @@ abstract final class ShortVideoWeb {
     required String videoId,
     required String userAgent,
     bool force = false,
+    bool ensureLogin = false,
+  }) {
+    return _resolvePlayUrl(
+      platformId: platformId,
+      videoId: videoId,
+      userAgent: userAgent,
+      force: force,
+      ensureLogin: ensureLogin,
+      retried: false,
+    );
+  }
+
+  /// [retried] 是内部标记：会话续期后只再解析一次，避免反复等网页。
+  static Future<ShortVideoResolved?> _resolvePlayUrl({
+    required String platformId,
+    required String videoId,
+    required String userAgent,
+    required bool force,
+    required bool ensureLogin,
+    required bool retried,
   }) async {
     lastPlayUrlError = '';
     if (videoId.isEmpty) {
       lastPlayUrlError = 'notfound';
       return null;
     }
+    final platform = ShortVideoPlatform.fromId(platformId);
     final cacheKey = '$platformId:$videoId';
     final at = _playUrlAt[cacheKey];
     if (!force &&
@@ -187,6 +302,12 @@ abstract final class ShortVideoWeb {
         DateTime.now().difference(at) < const Duration(minutes: 20)) {
       final cached = _playUrlCache[cacheKey];
       if (cached != null && cached.url.isNotEmpty) return cached;
+    }
+    // 用户主动粘贴 / 导入链接时，先把过期或缺失的网页会话续一次，
+    // 再回视频页解析；后台补元数据不主动等这一次网页加载。
+    var sessionRefreshed = false;
+    if (ensureLogin && platform != null) {
+      sessionRefreshed = await _refreshSessionIfNeeded(platform);
     }
     _ensureHandler();
     try {
@@ -220,7 +341,44 @@ abstract final class ShortVideoWeb {
         resolved = ShortVideoResolved(url: raw);
       }
       if (resolved == null || resolved.url.isEmpty) {
-        lastPlayUrlError = reason.isEmpty ? 'notfound' : reason;
+        var failure = _playReason(reason);
+        // 登录态 / 风控失败：先让网页把会话续一次，再解析一次。
+        // ensureLogin 已经在解析前续过的，不再重复等一遍网页。
+        if (!retried &&
+            platform != null &&
+            (failure == 'login' || failure == 'blocked') &&
+            !sessionRefreshed) {
+          final session = await hasSession(platform.cookieDomainNeedle);
+          // 明确没有会话时不用等网页加载，直接提示去登录。
+          if (session != false) {
+            final refreshed = await refreshSession(
+              domain: platform.cookieDomainNeedle,
+              url: platform.homeUrl,
+              userAgent: platform.userAgent,
+            );
+            sessionRefreshed = true;
+            // null = 没有原生通道（Android 兜底），别重复走一遍。
+            if (refreshed == true) {
+              final again = await _resolvePlayUrl(
+                platformId: platformId,
+                videoId: videoId,
+                userAgent: userAgent,
+                force: true,
+                ensureLogin: false,
+                retried: true,
+              );
+              if (again != null) return again;
+              failure = _playReason(lastPlayUrlError);
+            }
+          }
+        }
+        // 没续期却仍被判 login、而 cookie 里确实有会话：更像页面文字误判，
+        // 别再让已登录用户去登录。
+        if (failure == 'login' && platform != null && !sessionRefreshed) {
+          final session = await hasSession(platform.cookieDomainNeedle);
+          if (session == true) failure = 'empty';
+        }
+        lastPlayUrlError = failure;
         // Android 没有 shortvideo_web 原生通道（见 _channel），invokeMethod 会
         // 抛 MissingPluginException，落到下面的 catch。但即使用别的方式走到这里，
         // 也先试一次纯 Dart 兜底，别直接判死。
@@ -228,6 +386,7 @@ abstract final class ShortVideoWeb {
           platformId: platformId,
           videoId: videoId,
           cacheKey: cacheKey,
+          nativeReason: failure,
         );
       }
       _playUrlCache[cacheKey] = resolved;
@@ -242,6 +401,7 @@ abstract final class ShortVideoWeb {
         platformId: platformId,
         videoId: videoId,
         cacheKey: cacheKey,
+        nativeReason: '',
       );
     } catch (_) {
       lastPlayUrlError = 'network';
@@ -258,6 +418,7 @@ abstract final class ShortVideoWeb {
     required String platformId,
     required String videoId,
     required String cacheKey,
+    required String nativeReason,
   }) async {
     final platform = ShortVideoPlatform.fromId(platformId);
     if (platform == null) return null;
@@ -297,8 +458,24 @@ abstract final class ShortVideoWeb {
         return resolved;
       }
     }
-    lastPlayUrlError = 'fallback-all-failed';
+    // 兜底探测也失败时保留原生给的原因：login / blocked / network / empty
+    // 比笼统的 fallback-all-failed 更有指导性。
+    lastPlayUrlError =
+        nativeReason.isEmpty ? 'fallback-all-failed' : nativeReason;
     return null;
+  }
+
+  static String _playReason(String reason) {
+    switch (reason) {
+      case 'login':
+      case 'blocked':
+      case 'network':
+      case 'empty':
+      case 'notfound':
+        return reason;
+      default:
+        return 'notfound';
+    }
   }
 
   /// 只取两个字节确认地址真的能出流，别把整段视频拉下来。

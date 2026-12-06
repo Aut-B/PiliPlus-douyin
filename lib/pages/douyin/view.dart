@@ -479,12 +479,17 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     };
     ShortVideoWeb.onClosed = () {
       if (!mounted) return;
+      // 网页里可能刚登录、也可能刚轮换过 cookie：先丢掉这个站点的缓存，
+      // 后面的解析 / 下载直接读新值，别再用登录前的空串。
+      ShortVideoWeb.clearCookieCacheFor(platform.cookieDomainNeedle);
       _reload();
       // 未登录提示保留到下次真的检测到登录态：关掉网页也能看到
       // 「未登录，点右上角登录」，不会以为已经登录过了。
       setState(() => _status = '本地 ${_videos.length} 条');
       ShortVideoAutoCache.schedule();
       _sync(silent: true);
+      final pending = _pendingLink;
+      if (pending != null) unawaited(_retryPendingLink(pending));
     };
   }
 
@@ -589,6 +594,9 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   /// 上一次链接解析失败是否需要用户去网页登录后再试。
   bool _linkNeedsLogin = false;
 
+  /// 因登录态失败、等用户去网页登录后自动重试的那条链接。
+  ShortVideoShareLink? _pendingLink;
+
   Future<String?> _askShareLink() async {
     var initial = '';
     try {
@@ -605,7 +613,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('把抖音 / TikTok App 里的分享链接粘贴到这里，只加这一条，不用登录网页。'),
+            const Text(
+              '把抖音 / TikTok App 里的分享链接粘贴到这里，只加这一条；'
+              '解析需要网页登录态时会提示你登录。',
+            ),
             const SizedBox(height: 12),
             TextFormField(
               initialValue: initial,
@@ -655,11 +666,17 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     if (_addingLink) return;
     final input = await _askShareLink();
     if (!mounted || input == null) return;
-    var link = ShortVideoShareLink.parse(input);
+    final link = ShortVideoShareLink.parse(input);
     if (link == null) {
       _linkFailed('没识别到视频 id，请粘贴完整分享链接');
       return;
     }
+    await _addLink(link);
+  }
+
+  /// 已经解析出视频 id 的链接：展开短链、取直链、落库。
+  Future<void> _addLink(ShortVideoShareLink link) async {
+    if (_addingLink) return;
     setState(() {
       _addingLink = true;
       _linkNeedsLogin = false;
@@ -701,24 +718,32 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         videoId: link.videoId,
         userAgent: target.mobileUserAgent,
         force: true,
+        ensureLogin: true,
       );
       if (!mounted) return;
       if (resolved == null || resolved.url.isEmpty) {
+        _pendingLink = null;
         switch (ShortVideoWeb.lastPlayUrlError) {
-          case 'network':
-            _linkFailed('网络请求失败，请检查网络后重试', login: true);
           case 'login':
-            _linkFailed('需要登录网页后才能解析，请登录后再试', login: true);
-          case 'notfound':
+            _pendingLink = link;
             _linkFailed(
-              '没解析到可播放直链，请打开网页登录后再试',
+              '网页登录态已失效，请打开网页登录；回来后会自动重试',
               login: true,
             );
+          case 'blocked':
+            _linkFailed('平台要求安全验证或访问受限，请稍后重试');
+          case 'network':
+            _linkFailed('网络请求失败，请检查网络后重试');
+          case 'empty':
+          case 'notfound':
+            _linkFailed('没解析到可播放直链，请打开网页确认这条视频能正常播放');
           default:
-            _linkFailed('没拿到可播放直链，请稍后再试', login: true);
+            _linkFailed('没拿到可播放直链，请稍后再试');
         }
         return;
       }
+      _pendingLink = null;
+      _linkNeedsLogin = false;
       final title = resolved.title.trim();
       final video = ShortVideo(
         id: link.videoId,
@@ -762,6 +787,25 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     } finally {
       if (mounted) setState(() => _addingLink = false);
     }
+  }
+
+  /// 用户从网页登录回来：cookie 里确实有会话就自动重试一次解析。
+  Future<void> _retryPendingLink(ShortVideoShareLink link) async {
+    // 正在加别的链接时先不动：保留 _pendingLink，下次关网页再自动重试。
+    if (!mounted || _addingLink) return;
+    final domain = link.platform.cookieDomainNeedle;
+    final session = await ShortVideoWeb.hasSession(domain);
+    if (!mounted) return;
+    if (session != true) {
+      // 还是没登录：保留底栏入口，等用户再点一次。
+      if (_pendingLink != null) {
+        setState(() => _linkNeedsLogin = true);
+      }
+      return;
+    }
+    ShortVideoWeb.clearCookieCacheFor(domain);
+    _pendingLink = null;
+    await _addLink(link);
   }
 
   /// 播放页打开期间置位，避免连点把两个播放页叠在一起。
@@ -2472,7 +2516,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                     padding: EdgeInsets.zero,
                   ),
                   icon: const Icon(Icons.open_in_browser, size: 16),
-                  label: const Text('打开网页登录后再试'),
+                  label: const Text('打开网页登录，返回自动重试'),
                 ),
               ),
             if (_selecting)
