@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
+import 'package:PiliPlus/pages/douyin/repo.dart';
+import 'package:PiliPlus/pages/douyin/web_page.dart';
 import 'package:flutter/services.dart';
 
 /// 抓取网页的原生桥。
@@ -62,20 +65,34 @@ abstract final class ShortVideoWeb {
     bool loginFirst = false,
   }) async {
     _ensureHandler();
-    await _channel.invokeMethod('open', {
-      // loginFirst：6S 这类低内存机型上桌面版首页渲染不动，直接落到
-      // 能拉起登录表单的地址，别让用户先对着白屏找入口。
-      'url': loginFirst ? platform.loginFallbackUrl : platform.homeUrl,
-      'favoritesUrl': platform.favoritesUrl,
-      'loginUrl': platform.loginUrl,
-      'loginFallbackUrl': platform.loginFallbackUrl,
-      'cookieDomain': platform.cookieDomainNeedle,
-      'userAgent': platform.userAgent,
-      'title': '${platform.album} · 登录与抓取',
-      'hookScript': hookJs(platform),
-      'driverScript': driverJs(platform, knownCount: knownCount),
-      'loginFirst': loginFirst,
-    });
+    try {
+      await _channel.invokeMethod('open', {
+        // loginFirst：6S 这类低内存机型上桌面版首页渲染不动，直接落到
+        // 能拉起登录表单的地址，别让用户先对着白屏找入口。
+        'url': loginFirst ? platform.loginFallbackUrl : platform.homeUrl,
+        'favoritesUrl': platform.favoritesUrl,
+        'loginUrl': platform.loginUrl,
+        'loginFallbackUrl': platform.loginFallbackUrl,
+        'cookieDomain': platform.cookieDomainNeedle,
+        'userAgent': platform.userAgent,
+        'title': '${platform.album} · 登录与抓取',
+        'hookScript': hookJs(platform),
+        'driverScript': driverJs(platform, knownCount: knownCount),
+        'loginFirst': loginFirst,
+      });
+    } on MissingPluginException {
+      // Android 没有 piliplus/shortvideo_web 原生实现（整个通道层是空的）。
+      // 以前这里直接抛出去，用户看到「打开网页失败：MissingPluginException」，
+      // 连登录 TikTok 的机会都没有，也就拿不到 cookie。
+      // 现在退回 Dart 侧的 flutter_inappwebview 页面（Android 已注册该插件）。
+      lastPlayUrlError = 'no-native-channel';
+      await DouyinWebPage.open(
+        platform,
+        knownCount: knownCount,
+        loginFirst: loginFirst,
+      );
+      return;
+    }
     // 直接同步入口：打开后立刻让原生切到收藏页并开始抓取。
     if (autoStart) await _channel.invokeMethod('start');
   }
@@ -454,6 +471,27 @@ abstract final class ShortVideoWeb {
           'videoId': videoId,
           'host': Uri.tryParse(url)?.host ?? '',
           'uaKind': ua.contains('musically') ? 'app' : 'web',
+          'hasCookie': _sessionCookie.isNotEmpty,
+        });
+        return resolved;
+      }
+    }
+    // 长期接口全挂时（实测 tiktokv 四个域名都回 400 JSON），如果用户在
+    // WebView 里登录过，就用带 cookie 的网页播放页去要一条新鲜直链。
+    if (_sessionCookie.isNotEmpty) {
+      final viaPage = await _resolveViaWebPage(
+        platform: platform,
+        videoId: videoId,
+      );
+      if (viaPage != null && viaPage.isNotEmpty) {
+        final resolved = ShortVideoResolved(url: viaPage, expiresAt: 0);
+        _playUrlCache[cacheKey] = resolved;
+        _playUrlAt[cacheKey] = DateTime.now();
+        DiagProbe.event('resolve-via-page', <String, Object?>{
+          'platform': platformId,
+          'videoId': videoId,
+          'host': Uri.tryParse(viaPage)?.host ?? '',
+          'hasCookie': true,
         });
         return resolved;
       }
@@ -462,6 +500,70 @@ abstract final class ShortVideoWeb {
     // 比笼统的 fallback-all-failed 更有指导性。
     lastPlayUrlError =
         nativeReason.isEmpty ? 'fallback-all-failed' : nativeReason;
+    return null;
+  }
+
+  /// 带 cookie 请求视频页，从 HTML / 内嵌 JSON 里抠出 playAddr 直链。
+  ///
+  /// 这是 Android 上「有登录态但没有原生通道」时唯一能拿到新鲜直链的路：
+  /// 长期接口已死、收藏里的旧直链早过期，只有网页本身会下发新的签名地址。
+  static Future<String?> _resolveViaWebPage({
+    required ShortVideoPlatform platform,
+    required String videoId,
+  }) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final path = platform == ShortVideoPlatform.tiktok
+          ? 'https://www.tiktok.com/@i/video/$videoId'
+          : 'https://www.douyin.com/video/$videoId';
+      final request = await client.getUrl(Uri.parse(path));
+      request.headers.set(HttpHeaders.userAgentHeader, platform.userAgent);
+      request.headers.set(HttpHeaders.refererHeader, platform.referer);
+      request.headers.set(HttpHeaders.cookieHeader, _sessionCookie);
+      final response = await request.close().timeout(
+        const Duration(seconds: 12),
+      );
+      if (response.statusCode != 200) {
+        await response.drain<void>();
+        return null;
+      }
+      final text = await response.transform(utf8.decoder).join();
+      return _pickPlayAddr(text, platform);
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// 从页面文本里挑第一个像播放地址的 URL。
+  ///
+  /// TikTok 的 `playAddr` / 抖音的 `play_addr.url_list` 都是 JSON 里的字符串，
+  /// 页面可能内嵌成转义形式（`\u002F`、`\/`），所以先把转义还原再匹配。
+  static String? _pickPlayAddr(String raw, ShortVideoPlatform platform) {
+    var text = raw;
+    if (text.contains(r'\u002F') || text.contains(r'\/')) {
+      text = text
+          .replaceAll(r'\u002F', '/')
+          .replaceAll(r'\u002f', '/')
+          .replaceAll(r'\/', '/');
+    }
+    final patterns = platform == ShortVideoPlatform.tiktok
+        ? <RegExp>[
+            RegExp(r'"playAddr"\s*:\s*"(https:[^"]+)"'),
+            RegExp(r'"downloadAddr"\s*:\s*"(https:[^"]+)"'),
+          ]
+        : <RegExp>[
+            RegExp(r'"play_addr"\s*:\s*\{[^}]*?"url_list"\s*:\s*\[\s*"(https:[^"]+)"'),
+            RegExp(r'"playApi"\s*:\s*"(https:[^"]+)"'),
+          ];
+    for (final re in patterns) {
+      final m = re.firstMatch(text);
+      if (m != null) {
+        final url = m.group(1);
+        if (url != null && url.startsWith('http')) return url;
+      }
+    }
     return null;
   }
 
@@ -758,6 +860,49 @@ abstract final class ShortVideoWeb {
   static Future<void> start() => _channel.invokeMethod('start');
 
   static Future<void> stop() => _channel.invokeMethod('stop');
+
+  /// 从 WebView 抓到的响应体里解析条目并落库（Android 兜底链路用）。
+  ///
+  /// 与 iOS 原生走的是**同一个解析器**（[ShortVideoParser.parseIncremental]），
+  /// 所以两端存下来的收藏结构完全一致，WebDAV 同步也能互通。
+  /// 返回本次新增条数。
+  static int ingestCapturedBody({
+    required String body,
+    required ShortVideoPlatform platform,
+    String sourceUrl = '',
+  }) {
+    if (body.isEmpty) return 0;
+    final existing = ShortVideoRepo.load(platform);
+    final knownKeys = existing.map((e) => e.key).toSet();
+    final result = ShortVideoParser.parseIncremental(
+      body,
+      platform,
+      knownKeys: knownKeys,
+    );
+    if (result.videos.isEmpty) return 0;
+    ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...result.videos]);
+    DiagProbe.event('ingest-captured', <String, Object?>{
+      'platform': platform.id,
+      'added': result.videos.length,
+      'skipped': result.skipped,
+      'sourceHost': Uri.tryParse(sourceUrl)?.host ?? '',
+    });
+    return result.videos.length;
+  }
+
+  /// 缓存网页登录 cookie（Android 侧从 WebView 的 CookieManager 取出来）。
+  ///
+  /// 只存在内存里给播放/缓存链路用，不写日志、不落盘——cookie 值绝不进诊断包
+  /// （沿用既有约束：日志只记名字和长度）。
+  static void cacheCookie(String cookie) {
+    _sessionCookie = cookie;
+  }
+
+  /// 当前可用的网页 cookie。Android 上由 WebView 登录后写入；
+  /// iOS 上原生通道自己管理，这里返回空串即可。
+  static String get sessionCookie => _sessionCookie;
+
+  static String _sessionCookie = '';
 
   static Future<void> close() => _channel.invokeMethod('close');
 }
