@@ -1584,6 +1584,8 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   /// `play_addr.uri` 拼出来的官方播放接口（302 到 mp4），直链找不到时兜底。
   private var uriFallback: String?
   private var uriFoundAt = 0
+  /// 当前候选页开始加载的时刻，用于诊断 elapsedMs。
+  private var pageStartedAt = Date()
 
   init(
     videoId: String,
@@ -1599,8 +1601,8 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   }
 
   func start() {
-    // TikTok 的 embed 页是服务端直出的，先用一次轻量 HTTP 试试：2G 内存的
-    // 6s 上能省掉一整个 WKWebView。失败再退回 WebView。
+    // TikTok 先用一次轻量 HTTP 预取 @i/video 页（移动 UA，约 150KB），
+    // 2G 内存的 6s 上能省掉一整个 WKWebView。失败再退回 WebView。
     if platform == "tiktok" {
       prefetch()
       return
@@ -1617,9 +1619,9 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       ]
     }
     return [
-      "https://www.tiktok.com/embed/v2/\(videoId)",
       "https://www.tiktok.com/@i/video/\(videoId)",
       "https://m.tiktok.com/v/\(videoId).html",
+      "https://www.tiktok.com/embed/v2/\(videoId)",
     ]
   }
 
@@ -1643,40 +1645,70 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       startWebView()
       return
     }
+    // 只服务 TikTok（start() 里抖音直接走 WKWebView）：移动 Safari UA 只需
+    // 下载约 150KB（桌面 UA 约 410KB），playAddr / desc / nickname / cover /
+    // duration 一样齐全。
+    let ua = ShortVideoPlayResolver.mobileUA
+    let startedAt = Date()
     var request = URLRequest(url: url)
     request.timeoutInterval = 8
-    request.setValue(
-      userAgent.isEmpty
-        ? "Mozilla/5.0 (iPhone; CPU iPhone OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1"
-        : userAgent,
-      forHTTPHeaderField: "User-Agent"
-    )
+    request.setValue(ua, forHTTPHeaderField: "User-Agent")
     request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
     request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
     // 必须强引用 self：prefetch 阶段还没有 webView 持有 resolver，
     // 弱引用会让对象在请求返回前就释放掉。
     let task = URLSession.shared.dataTask(with: request) { [self] data, _, _ in
-      var found: String?
+      var picked: (url: String, source: String)?
       var foundMeta = ShortVideoPlayMeta()
       if let data = data, data.count > 1024, data.count < 4_000_000,
          let text = String(data: data, encoding: .utf8) {
-        found = ShortVideoPlayResolver.pick(text)
+        picked = ShortVideoPlayResolver.pickDetailed(text)
         foundMeta = ShortVideoPlayResolver.parseMeta(
           text,
           platform: self.platform
         )
       }
+      let bytes = data?.count ?? 0
+      let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
       DispatchQueue.main.async {
         guard !self.finished else { return }
-        if let found = found {
+        self.traceResolve(
+          source: "prefetch",
+          candidate: 0,
+          ua: ua,
+          bytes: bytes,
+          elapsedMs: elapsedMs,
+          pick: picked?.source ?? "none"
+        )
+        if let picked = picked {
           self.meta.merge(foundMeta)
-          self.finish(found)
+          self.finish(picked.url)
         } else {
           self.startWebView()
         }
       }
     }
     task.resume()
+  }
+
+  /// 解析路径诊断：下一份 diag 直接看出这次走 prefetch 还是 webview、
+  /// 第几个候选、哪种 UA、下了多少字节、花了多久、pick 命中哪条分支。
+  private func traceResolve(
+    source: String,
+    candidate: Int,
+    ua: String,
+    bytes: Int,
+    elapsedMs: Int,
+    pick: String
+  ) {
+    let uaKind = ua.contains("Mobile") || ua.contains("Android")
+      ? "mobile"
+      : "desktop"
+    PipTrace.log(
+      "play-resolve resolver-source=\(source) candidate=\(candidate) "
+        + "ua=\(uaKind) bytes=\(bytes) elapsedMs=\(elapsedMs) "
+        + "pick=\(pick) videoId=\(videoId)"
+    )
   }
 
   private func startWebView() {
@@ -1722,6 +1754,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     }
     var request = URLRequest(url: url)
     request.setValue(effectiveUserAgent(), forHTTPHeaderField: "User-Agent")
+    pageStartedAt = Date()
     web.load(request)
   }
 
@@ -1730,12 +1763,23 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     ticks += 1
     // 约 18 秒还没捞到就放弃，别把播放卡住。
     if ticks > 20 {
+      // 放弃时也留一条诊断：否则 diag 里只有「没有 play-resolve 行」，
+      // 分不清是没走到解析还是 webview 一直没命中。WKWebView 不暴露页面
+      // 下载字节，这里 bytes 记 0。
+      traceResolve(
+        source: "webview",
+        candidate: candidate,
+        ua: effectiveUserAgent(),
+        bytes: 0,
+        elapsedMs: Int(Date().timeIntervalSince(pageStartedAt) * 1000),
+        pick: "none"
+      )
       finish(uriFallback, reason: failureReason())
       return
     }
     // 第 7 / 13 个 tick 依次换下一个候选页：
     // 抖音 www → iesdouyin/share → m.douyin/share；
-    // TikTok embed → 主页 → 移动版。
+    // TikTok @i/video → m.tiktok → embed。
     if ticks == 7 || ticks == 13 {
       let list = pages()
       let next = candidate + 1
@@ -1806,11 +1850,17 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     // parseMeta/pick，内部 split 全量切分，6S 上单次可达 5.3 秒，把主线程直接堵死
     // （画面/滑动全卡）。改成在后台线程解析，只在主线程回写状态/finish。
     let platform = self.platform
+    let candidateIndex = self.candidate
+    let ua = self.effectiveUserAgent()
+    let elapsedMs = Int(Date().timeIntervalSince(self.pageStartedAt) * 1000)
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self else { return }
       PipTrace.setPhase("play-parse")
       let parsedMeta = ShortVideoPlayResolver.parseMeta(text, platform: platform)
-      let pickedURL = ShortVideoPlayResolver.pick(text)
+      let picked = ShortVideoPlayResolver.pickDetailed(text)
+      let pickedURL = picked?.url
+      let pickedSource = picked?.source ?? "none"
+      let pageBytes = text.utf8.count
       let pickedURI = ShortVideoPlayResolver.pickPlayURI(text)
       let lower = text.lowercased()
       // 排查发现：整段网页文本里只要出现 "passport"，就被判成登录墙——
@@ -1832,6 +1882,16 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
         guard !self.finished else { return }
         self.meta.merge(parsedMeta)
         if let pickedURL = pickedURL {
+          // WKWebView 不暴露页面下载字节；这里的 bytes 是桥回主线程的
+          // 文本字节数，prefetch 那条才是真实下载字节。
+          self.traceResolve(
+            source: "webview",
+            candidate: candidateIndex,
+            ua: ua,
+            bytes: pageBytes,
+            elapsedMs: elapsedMs,
+            pick: pickedSource
+          )
           self.finish(pickedURL)
           return
         }
@@ -2205,8 +2265,15 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
 
   /// 在页面 JSON 里挑一条能直接下的地址：优先 play_addr.url_list。
   static func pick(_ text: String) -> String? {
-    if let url = pickPlayAddr(text) { return url }
-    return pickAnyCDN(text)
+    pickDetailed(text)?.url
+  }
+
+  /// 命中来源（snake / camel / cdn）一并返回，供诊断日志标注走了哪条路径。
+  static func pickDetailed(_ text: String) -> (url: String, source: String)? {
+    if let url = pickPlayAddr(text) { return (url, "snake") }
+    if let url = pickPlayAddrCamel(text) { return (url, "camel") }
+    if let url = pickAnyCDN(text) { return (url, "cdn") }
+    return nil
   }
 
   private static func pickPlayAddr(_ text: String) -> String? {
@@ -2219,6 +2286,31 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       let tail = String(text[key.lowerBound...].prefix(4000))
       if let url = urlList(in: tail) { return url }
       searchStart = key.upperBound
+    }
+    return nil
+  }
+
+  /// TikTok 页面给的是 camelCase `"playAddr":"https:\u002F\u002F..."`（裸字符串、
+  /// 没有 url_list）：取 key 后第一个引号串，还原转义后再过 isPlayable，
+  /// 省掉 pickAnyCDN 的全量扫描。
+  private static func pickPlayAddrCamel(_ text: String) -> String? {
+    var searchStart = text.startIndex
+    while searchStart < text.endIndex,
+          let key = text.range(
+            of: "\"playAddr\"",
+            range: searchStart..<text.endIndex
+          ) {
+      searchStart = key.upperBound
+      guard let open = text.range(
+        of: "\"",
+        range: searchStart..<text.endIndex
+      ) else { continue }
+      guard let close = text.range(
+        of: "\"",
+        range: open.upperBound..<text.endIndex
+      ) else { continue }
+      let token = unescape(String(text[open.upperBound..<close.lowerBound]))
+      if token.hasPrefix("http"), isPlayable(token) { return token }
     }
     return nil
   }
