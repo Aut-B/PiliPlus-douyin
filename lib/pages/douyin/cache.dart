@@ -331,6 +331,7 @@ abstract final class ShortVideoMediaCache {
           ua: nativeUa,
           sw: sw,
           error: settled.error,
+          bytes: await _sizeOf(settled.path),
         );
         return settled;
       }
@@ -376,6 +377,7 @@ abstract final class ShortVideoMediaCache {
               ),
               sw: sw,
               error: settled.error,
+              bytes: await _sizeOf(settled.path),
             );
             return settled;
           }
@@ -412,6 +414,7 @@ abstract final class ShortVideoMediaCache {
             ua: dartUa,
             sw: sw,
             error: settled.error,
+            bytes: await _sizeOf(settled.path),
           );
           return settled;
         }
@@ -486,6 +489,7 @@ abstract final class ShortVideoMediaCache {
     required String ua,
     required Stopwatch sw,
     String? error,
+    int bytes = 0,
   }) {
     DiagProbe.event('cache-done', <String, Object?>{
       'key': key,
@@ -494,8 +498,19 @@ abstract final class ShortVideoMediaCache {
       'via': via,
       'uaKind': ua.contains('musically') ? 'app' : 'web',
       'ms': sw.elapsedMilliseconds,
+      'bytes': bytes,
       if (error != null && error.isNotEmpty) 'error': error,
     });
+  }
+
+  /// 落盘文件大小，读失败返回 0（只为诊断，绝不影响主流程）。
+  static Future<int> _sizeOf(String? path) async {
+    if (path == null || path.isEmpty) return 0;
+    try {
+      return await File(path).length();
+    } catch (_) {
+      return 0;
+    }
   }
 
   static String _hostOf(String url) {
