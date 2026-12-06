@@ -285,14 +285,24 @@ class ShortVideo {
   final int playExpiresAt;
 
   /// 不带过期签名的播放地址；没有 `videoId` 时返回 null。
-  String? get stableUrl {
+  ///
+  /// [quality] 是给 CDN 的清晰度提示。以前这里写死 `ratio=720p`，于是任何
+  /// 设备只要回退到这条长期地址就被压成 720p——15PM 用户报「画中画有时明显
+  /// 很糊」就是这个：不是性能策略波及高配机，是兜底地址把画质写死了。
+  ///
+  /// 现在由调用方按设备能力给：6S 这类低内存机继续 720p（省流量、解码压力小），
+  /// 其它机型给 1080p。不传则不带 ratio，让服务端按原始清晰度返回。
+  String? stableUrl({String? quality}) {
     if (videoId.isEmpty) return null;
     final encoded = Uri.encodeComponent(videoId);
+    final ratio = (quality == null || quality.isEmpty)
+        ? ''
+        : '&ratio=$quality';
     return platform == 'tiktok'
         ? 'https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/play/'
-              '?video_id=$encoded&ratio=720p&line=0'
+              '?video_id=$encoded$ratio&line=0'
         : 'https://www.iesdouyin.com/aweme/v1/play/'
-              '?video_id=$encoded&ratio=720p&line=0';
+              '?video_id=$encoded$ratio&line=0';
   }
 
   /// 跨 App 的唯一键（不同平台的数字 id 会撞）。
@@ -801,3 +811,14 @@ List<ShortVideo> mergeShortVideos(
 
   return order.map((key) => byKey[key]!).toList();
 }
+
+/// TikTok 的 \weme/v1/play/\ 只认 App 的 UA，桌面 Safari 的 UA 会被直接拒掉，
+/// 探出来全是 403——同步过来的 TikTok 一条都播不了就是这个原因。
+///
+/// 放在 models.dart 而不是 queue.dart：queue 和 web 都要用它，放 queue 会让
+/// web 反向 import queue 形成循环。
+const tiktokAppUserAgent =
+    'com.zhiliaoapp.musically/2022803040 (Linux; U; Android 12; en; '
+    'Pixel 6; Build/SQ3A.220705.004;tt-ok/3.12.13.4-tiktok) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 '
+    'Chrome/99.0.4844.88 Mobile Safari/537.36';

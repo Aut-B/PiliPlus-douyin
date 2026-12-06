@@ -5,6 +5,7 @@ import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/pages/douyin/cache.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
+import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
 
@@ -185,11 +186,6 @@ const _biliUserAgent =
 
 /// TikTok 的 `aweme/v1/play/` 只认 App 的 UA，桌面 Safari 的 UA 会被直接拒掉，
 /// 探出来全是 403——同步过来的 TikTok 一条都播不了就是这个原因。
-const tiktokAppUserAgent =
-    'com.zhiliaoapp.musically/2022803040 (Linux; U; Android 12; en; '
-    'Pixel 6; Build/SQ3A.220705.004;tt-ok/3.12.13.4-tiktok) '
-    'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 '
-    'Chrome/99.0.4844.88 Mobile Safari/537.36';
 
 /// 播放某条短视频时该用哪套 header。
 ///
@@ -490,8 +486,17 @@ void diagStreamChoice({
   });
 }
 
+/// 这条设备该向 CDN 要什么清晰度。
+///
+/// 以前所有设备都写死 720p，15PM 用户报「画中画有时明显很糊」就是它——
+/// 不是 6S 的性能策略波及高配机，是兜底地址把画质定死了。
+/// 现在按内存分流：低内存（6S 这类）继续 720p，省流量也省解码；
+/// 其它机型给 1080p。
+String stableQualityForCurrentDevice() =>
+    ShortVideoPerf.lowMemory ? '720p' : '1080p';
+
 /// 老播放接口，多个域名各试一次（TikTok 单域名经常整片 403）。
-List<String> stableUrls(ShortVideo video) {
+List<String> stableUrls(ShortVideo video, {String? quality}) {
   if (video.videoId.isEmpty) return const [];
   final encoded = Uri.encodeComponent(video.videoId);
   final hosts = video.platform == 'tiktok'
@@ -512,8 +517,11 @@ List<String> stableUrls(ShortVideo video) {
           'https://www.iesdouyin.com/aweme/v1/play/',
           'https://aweme.snssdk.com/aweme/v1/play/',
         ];
+  final q = (quality == null || quality.isEmpty)
+      ? ''
+      : '&ratio=$quality';
   return [
-    for (final host in hosts) '$host?video_id=$encoded&ratio=720p&line=0',
+    for (final host in hosts) '$host?video_id=$encoded$q&line=0',
   ];
 }
 
@@ -525,7 +533,7 @@ Future<String?> _probeStable(
   final userAgent = platform == ShortVideoPlatform.tiktok
       ? tiktokAppUserAgent
       : platform.userAgent;
-  for (final url in stableUrls(video)) {
+  for (final url in stableUrls(video, quality: stableQualityForCurrentDevice())) {
     if (await _probe(url, userAgent, platform.referer, cookie)) return url;
   }
   return null;

@@ -177,7 +177,7 @@ abstract final class ShortVideoAutoCache {
     final cookie = await ShortVideoWeb.cookieHeader(
       platform.cookieDomainNeedle,
     );
-    final stable = stableUrls(video);
+    final stable = stableUrls(video, quality: stableQualityForCurrentDevice());
     final urls = <String>[
       // TikTok 的长期地址优先；签名直链兜底。
       if (platform == ShortVideoPlatform.tiktok) ...stable,

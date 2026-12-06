@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
+import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:flutter/services.dart';
 
 /// 抓取网页的原生桥。
@@ -219,14 +221,113 @@ abstract final class ShortVideoWeb {
       }
       if (resolved == null || resolved.url.isEmpty) {
         lastPlayUrlError = reason.isEmpty ? 'notfound' : reason;
-        return null;
+        // Android 没有 shortvideo_web 原生通道（见 _channel），invokeMethod 会
+        // 抛 MissingPluginException，落到下面的 catch。但即使用别的方式走到这里，
+        // 也先试一次纯 Dart 兜底，别直接判死。
+        return _resolvePlayUrlFallback(
+          platformId: platformId,
+          videoId: videoId,
+          cacheKey: cacheKey,
+        );
       }
       _playUrlCache[cacheKey] = resolved;
       _playUrlAt[cacheKey] = DateTime.now();
       return resolved;
+    } on MissingPluginException {
+      // Android 侧没有实现 piliplus/shortvideo_web，开离屏网页解析这条路不存在。
+      // 以前这里直接返回 null，用户在 APK 上就是「点了没反应 / 播不了」。
+      // 现在退回纯 Dart：用 videoId 拼长期播放接口，能通就直接播（流式、不落盘）。
+      lastPlayUrlError = 'no-native-channel';
+      return _resolvePlayUrlFallback(
+        platformId: platformId,
+        videoId: videoId,
+        cacheKey: cacheKey,
+      );
     } catch (_) {
       lastPlayUrlError = 'network';
       return null;
+    }
+  }
+
+  /// 纯 Dart 兜底：不开网页，直接用 videoId 拼长期播放接口。
+  ///
+  /// 这条路不依赖 WKWebView/WebView，所以 Android 也能用。TikTok 的
+  /// `aweme/v1/play/` 只认 App UA（见 tiktokAppUserAgent），抖音认网页 UA。
+  /// 能连通就直接交给播放器流式播放，不落盘。
+  static Future<ShortVideoResolved?> _resolvePlayUrlFallback({
+    required String platformId,
+    required String videoId,
+    required String cacheKey,
+  }) async {
+    final platform = ShortVideoPlatform.fromId(platformId);
+    if (platform == null) return null;
+    final ua = platform == ShortVideoPlatform.tiktok
+        ? tiktokAppUserAgent
+        : platform.userAgent;
+    final quality = ShortVideoPerf.lowMemory ? '720p' : '1080p';
+    final encoded = Uri.encodeComponent(videoId);
+    final candidates = platform == ShortVideoPlatform.tiktok
+        ? <String>[
+            'https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/play/'
+                '?video_id=$encoded&ratio=$quality&line=0',
+            'https://api19-normal-c-useast1a.tiktokv.com/aweme/v1/play/'
+                '?video_id=$encoded&ratio=$quality&line=0',
+            'https://api22-normal-c-useast1a.tiktokv.com/aweme/v1/play/'
+                '?video_id=$encoded&ratio=$quality&line=0',
+            'https://api-h2.tiktokv.com/aweme/v1/play/'
+                '?video_id=$encoded&ratio=$quality&line=0',
+          ]
+        : <String>[
+            'https://www.iesdouyin.com/aweme/v1/play/'
+                '?video_id=$encoded&ratio=$quality&line=0',
+            'https://aweme.snssdk.com/aweme/v1/play/'
+                '?video_id=$encoded&ratio=$quality&line=0',
+          ];
+    for (final url in candidates) {
+      if (await _probePlayable(url, ua, platform.referer)) {
+        final resolved = ShortVideoResolved(url: url, expiresAt: 0);
+        _playUrlCache[cacheKey] = resolved;
+        _playUrlAt[cacheKey] = DateTime.now();
+        DiagProbe.event('resolve-fallback', <String, Object?>{
+          'platform': platformId,
+          'videoId': videoId,
+          'host': Uri.tryParse(url)?.host ?? '',
+          'uaKind': ua.contains('musically') ? 'app' : 'web',
+        });
+        return resolved;
+      }
+    }
+    lastPlayUrlError = 'fallback-all-failed';
+    return null;
+  }
+
+  /// 只取两个字节确认地址真的能出流，别把整段视频拉下来。
+  static Future<bool> _probePlayable(
+    String url,
+    String userAgent,
+    String referer,
+  ) async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    try {
+      final request = await client.getUrl(Uri.parse(url));
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
+      request.headers.set(HttpHeaders.userAgentHeader, userAgent);
+      if (referer.isNotEmpty) {
+        request.headers.set(HttpHeaders.refererHeader, referer);
+      }
+      final response = await request.close().timeout(
+        const Duration(seconds: 8),
+      );
+      final mime = response.headers.contentType?.mimeType ?? '';
+      final ok =
+          (response.statusCode == 200 || response.statusCode == 206) &&
+          !mime.contains('html');
+      await response.drain<void>();
+      return ok;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
     }
   }
 

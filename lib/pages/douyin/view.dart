@@ -152,6 +152,19 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   /// 56 只够旧的 BottomNavigationBar，默认的 M3 导航栏比它高 24。
   static const double _mainBottomNavHeight = 88;
 
+  /// 本页操作条的收起行程。按 M3 导航栏的 80 作为手指累计位移上限；
+  /// 真正位移用 [FractionalTranslation] 按底栏自身高度换算，多选时底栏
+  /// 变高也能完整移出屏幕。
+  static const double _barSlideDistance = 80;
+
+  /// 本页底部操作条的收起位移：0 = 展开，[_barSlideDistance] = 完全收起。
+  ///
+  /// 用 ValueNotifier 而不是 setState：滚动时只重建底栏和列表底部 padding，
+  /// 不重建整页（与 B站首页 CommonPageState 的 Rx 局部刷新一致）。
+  final ValueNotifier<double> _bottomBarOffset = ValueNotifier<double>(0);
+
+  MainController? _mainController;
+
   /// 主界面悬浮四 tab 导航栏的位移，与 B站首页 `CommonPageState` 共用
   /// 同一个 Rx（量纲是 `Style.topBarHeight`）。用户在设置里关掉「隐藏底栏」
   /// 时该值为 null。
@@ -209,9 +222,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   @override
   void initState() {
     super.initState();
-    _mainBarOffset = Get.isRegistered<MainController>()
-        ? Get.find<MainController>().barOffset
+    _mainController = Get.isRegistered<MainController>()
+        ? Get.find<MainController>()
         : null;
+    _mainBarOffset = _mainController?.barOffset;
     _reload();
     _refreshCacheSize();
     _status = _videos.isEmpty
@@ -220,12 +234,18 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _autoSync());
   }
 
-  /// 上滑累计正位移收起主界面导航栏，下滑再退回来；只跟随手指拖动，
-  /// 松手后的惯性滚动不改位移，避免回弹闪动。
+  /// 上滑累计正位移收起主界面导航栏和本页操作条，下滑再退回来；
+  /// 只跟随手指拖动，松手后的惯性滚动不改位移，避免回弹闪动。
   bool _onScrollNotification(ScrollNotification notification) {
     if (_videos.isEmpty || notification.metrics.axis == Axis.horizontal) {
       return false;
     }
+    final controller = _mainController;
+    // 与 CommonPageState 一致：横屏走侧边栏时不参与联动。
+    if (controller != null && !controller.useBottomNav) return false;
+    final mainBarOffset = _mainBarOffset;
+    // 用户在设置里关掉「隐藏底栏」时，本页操作条也不跟着收起。
+    if (mainBarOffset == null) return false;
     final double delta;
     if (notification is ScrollUpdateNotification) {
       if (notification.dragDetails == null) return false;
@@ -238,22 +258,27 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     if (delta == 0) return false;
     // 列表在顶部继续下拉时不要收起底栏（与 CommonPageState 一致）。
     if (notification.metrics.pixels < 0 && delta > 0) return false;
-    final mainBarOffset = _mainBarOffset;
-    if (mainBarOffset != null) {
-      mainBarOffset.value = clampDouble(
-        mainBarOffset.value + delta,
-        0.0,
-        Style.topBarHeight,
-      );
-    }
+    mainBarOffset.value = clampDouble(
+      mainBarOffset.value + delta,
+      0.0,
+      Style.topBarHeight,
+    );
+    _bottomBarOffset.value = clampDouble(
+      _bottomBarOffset.value + delta,
+      0.0,
+      _barSlideDistance,
+    );
     return false;
   }
 
-  /// 主界面悬浮导航栏回到展开状态。
-  void _resetMainBarOffset() {
+  /// 主界面导航栏和本页操作条一起回到展开状态。
+  void _resetBarOffsets() {
     final mainBarOffset = _mainBarOffset;
     if (mainBarOffset != null && mainBarOffset.value != 0) {
       mainBarOffset.value = 0;
+    }
+    if (_bottomBarOffset.value != 0) {
+      _bottomBarOffset.value = 0;
     }
   }
 
@@ -271,6 +296,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
 
   @override
   void dispose() {
+    _bottomBarOffset.dispose();
     // 切到别的 tab 时本页可能带着主界面底栏的位移一起消失：延到下一帧
     // 复位，避免在销毁过程中触发主界面重建。主界面控制器若已关闭，
     // 写入会被 Rx 自己忽略。
@@ -283,11 +309,23 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(covariant ShortVideoFavoritesPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.selecting != widget.selecting) {
+      // 多选条的高度会变；父级「全选 / 删除后」把 selecting 置 false 时
+      // 也要复位，否则可能停在半收起状态。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _resetBarOffsets();
+      });
+    }
+  }
+
   void _reload() {
     final stored = ShortVideoRepo.load(platform);
     if (!mounted) return;
     // 切换平台/重新拉取后列表回到顶部，底栏也跟着展开。
-    _resetMainBarOffset();
+    _resetBarOffsets();
     setState(() {
       _videos
         ..clear()
@@ -472,7 +510,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     } finally {
       _openingWeb = false;
       // 网页是独立路由，回来时把底栏展开，别停在上次滚动的收起态。
-      if (mounted) _resetMainBarOffset();
+      if (mounted) _resetBarOffsets();
     }
   }
 
@@ -500,7 +538,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     } finally {
       _openingWeb = false;
       // 与打开网页一致：独立路由返回后把底栏展开。
-      if (mounted) _resetMainBarOffset();
+      if (mounted) _resetBarOffsets();
     }
   }
 
@@ -531,8 +569,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       }
       return;
     }
+    final wasEmpty = _videos.isEmpty;
     _videos.addAll(added);
     ShortVideoRepo.save(platform, _videos);
+    if (mounted && wasEmpty) _resetBarOffsets();
     ShortVideoAutoCache.schedule();
     if (mounted) {
       setState(
@@ -739,7 +779,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     } finally {
       _openingPlayer = false;
       // 播放页是独立路由，本页底栏不参与其竖滑；退出回来时重新展开。
-      if (mounted) _resetMainBarOffset();
+      if (mounted) _resetBarOffsets();
     }
   }
 
@@ -1131,7 +1171,8 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         });
         final urls = <String>[
           if (video.playUrl.isNotEmpty) video.playUrl,
-          ...stableUrls(video),
+          // 缓存也按设备能力要清晰度：6S 720p 省空间，高配机 1080p。
+          ...stableUrls(video, quality: stableQualityForCurrentDevice()),
         ];
         final total = videos.length;
         final result = await ShortVideoMediaCache.download(
@@ -1481,10 +1522,19 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
           ),
         ],
       ),
-      // 操作条常驻在页面底部，不再跟随滚动上下平移：平移会让按钮
-      // 滑到悬浮导航栏下面，看起来像被压住、点不到。
-      // 底栏自己补系统安全区与主界面导航栏高度。
-      bottomNavigationBar: _videos.isEmpty ? null : _bottomBar(theme),
+      // 操作条跟随手指上下滑：上滑移出屏幕，下滑回来。FractionalTranslation
+      // 按底栏自身高度位移，多选时变高也能完整收起；滚动路径上只局部
+      // 重建，不每帧 setState 整页。
+      bottomNavigationBar: _videos.isEmpty
+          ? null
+          : ValueListenableBuilder<double>(
+              valueListenable: _bottomBarOffset,
+              child: _bottomBar(theme),
+              builder: (context, offset, child) => FractionalTranslation(
+                translation: Offset(0, offset / _barSlideDistance),
+                child: child,
+              ),
+            ),
       ),
     );
   }
@@ -1998,15 +2048,21 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
 
   Widget _list(ThemeData theme, double bottomInset) {
     final layout = _FavoritesLayout.forWidth(MediaQuery.sizeOf(context).width);
-    return ListView.builder(
-      padding: EdgeInsets.fromLTRB(
-        layout.edge,
-        0,
-        layout.edge,
-        bottomInset + layout.gap,
-      ),
-      itemCount: _videos.length,
-      itemBuilder: (context, index) {
+    return ValueListenableBuilder<double>(
+      valueListenable: _bottomBarOffset,
+      builder: (context, offset, _) {
+        // 底栏被移走后不能还按整条底栏高度留白，否则最后一张卡片
+        // 下面会空一大块。padding 随收起比例线性减到 0。
+        final collapsed = clampDouble(offset / _barSlideDistance, 0.0, 1.0);
+        return ListView.builder(
+          padding: EdgeInsets.fromLTRB(
+            layout.edge,
+            0,
+            layout.edge,
+            bottomInset * (1 - collapsed) + layout.gap,
+          ),
+          itemCount: _videos.length,
+          itemBuilder: (context, index) {
         final video = _videos[index];
         final checked = widget.selected.containsKey(video.key);
         return Padding(
@@ -2212,6 +2268,8 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
               ),
             ),
           ),
+            );
+          },
         );
       },
     );
