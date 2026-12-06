@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
@@ -279,9 +280,22 @@ abstract final class ShortVideoMediaCache {
       );
     }
     _inFlight.add(key);
+    // 缓存下载全链路埋点：用户 187 报「明明能播但有的缓存报错、有的又能」，
+    // 而 diag 里连一次缓存尝试都看不到——失败只弹了 toast。这里把
+    // start / ok / fail 全部落盘，失败带每个候选地址的具体错误。
+    final sw = Stopwatch()..start();
+    DiagProbe.event('cache-start', <String, Object?>{
+      'key': key,
+      'platform': video.platform,
+      'urlCount': urls.length,
+      'firstHost': urls.isEmpty ? '' : _hostOf(urls.first),
+    });
     try {
       final existing = await _existingPath(video);
-      if (existing != null) return ShortVideoDownload(path: existing);
+      if (existing != null) {
+        DiagProbe.event('cache-skip', <String, Object?>{'key': key});
+        return ShortVideoDownload(path: existing);
+      }
       final target = await _fileFor(video);
       final errors = <String>[];
 
@@ -290,16 +304,35 @@ abstract final class ShortVideoMediaCache {
       final cookieDomain = video.platform == 'tiktok'
           ? 'tiktok.com'
           : 'douyin.com';
+      // UA 必须和播放器用同一套。播放器对 TikTok 是全程 App UA（187 起），
+      // 下载器以前固定拿网页 UA，于是同一条直链「能播不能下」——用户实测
+      // v16-webapp-prime.us.tiktok.com 播放成功、下载 403 就是这个。
+      final nativeUa = _uaFor(
+        urls.isEmpty ? '' : urls.first,
+        userAgent,
+        appUserAgent,
+        platform: video.platform,
+      );
       final nativePath = await ShortVideoWeb.nativeDownload(
         urls: urls,
         destPath: target.path,
-        userAgent: userAgent,
+        userAgent: nativeUa,
         referer: referer,
         cookieDomain: cookieDomain,
         onProgress: onProgress,
       );
       if (nativePath != null) {
-        return await _settle(video);
+        final settled = await _settle(video);
+        _diagCacheDone(
+          key: key,
+          platform: video.platform,
+          ok: settled.path != null,
+          via: 'native',
+          ua: nativeUa,
+          sw: sw,
+          error: settled.error,
+        );
+        return settled;
       }
       if (ShortVideoWeb.lastDownloadError.isNotEmpty) {
         errors.add('native: ${ShortVideoWeb.lastDownloadError}');
@@ -317,13 +350,34 @@ abstract final class ShortVideoMediaCache {
           final retried = await ShortVideoWeb.nativeDownload(
             urls: [fresh.url],
             destPath: target.path,
-            userAgent: userAgent,
+            // 重解析拿到的是新签名直链，同样要按平台的播放 UA 下发。
+            userAgent: _uaFor(
+              fresh.url,
+              userAgent,
+              appUserAgent,
+              platform: video.platform,
+            ),
             referer: referer,
             cookieDomain: cookieDomain,
             onProgress: onProgress,
           );
           if (retried != null) {
-            return await _settle(video);
+            final settled = await _settle(video);
+            _diagCacheDone(
+              key: key,
+              platform: video.platform,
+              ok: settled.path != null,
+              via: 'relink',
+              ua: _uaFor(
+                fresh.url,
+                userAgent,
+                appUserAgent,
+                platform: video.platform,
+              ),
+              sw: sw,
+              error: settled.error,
+            );
+            return settled;
           }
           errors.add('fresh: ${ShortVideoWeb.lastDownloadError}');
         } else {
@@ -334,23 +388,50 @@ abstract final class ShortVideoMediaCache {
       // 三、Dart 兜底（抖音一直走这条也能成）。
       for (final url in urls) {
         if (url.isEmpty) continue;
+        final dartUa = _uaFor(
+          url,
+          userAgent,
+          appUserAgent,
+          platform: video.platform,
+        );
         final error = await _fetch(
           url,
           target,
-          userAgent: _uaFor(url, userAgent, appUserAgent),
+          userAgent: dartUa,
           referer: referer,
           cookie: cookie,
           onProgress: onProgress,
         );
         if (error == null) {
-          return await _settle(video);
+          final settled = await _settle(video);
+          _diagCacheDone(
+            key: key,
+            platform: video.platform,
+            ok: settled.path != null,
+            via: 'dart',
+            ua: dartUa,
+            sw: sw,
+            error: settled.error,
+          );
+          return settled;
         }
         errors.add('${_hostOf(url)}: $error');
       }
-      return ShortVideoDownload(
-        error: errors.isEmpty ? '没有可用的地址' : errors.join(' / '),
+      final message = errors.isEmpty ? '没有可用的地址' : errors.join(' / ');
+      // 失败必须落盘：以前只弹 toast，用户发来的 diag 里连一次缓存尝试都
+      // 看不到，只能靠截图里的 toast 文本反推。
+      _diagCacheDone(
+        key: key,
+        platform: video.platform,
+        ok: false,
+        via: 'none',
+        ua: nativeUa,
+        sw: sw,
+        error: message,
       );
+      return ShortVideoDownload(error: message);
     } finally {
+      sw.stop();
       _inFlight.remove(key);
     }
   }
@@ -369,14 +450,52 @@ abstract final class ShortVideoMediaCache {
     return ShortVideoDownload(path: path);
   }
 
-  /// 长期地址（tiktokv.com）只认 App 的 UA，签名直链则要用网页 UA。
-  static String _uaFor(String url, String webUa, String appUa) {
+  /// TikTok 的播放/下载地址该用哪套 UA。
+  ///
+  /// 以前只把 `tiktokv.com` / `snssdk.com` 当「App UA 域」，其余全用网页 UA。
+  /// 但 TikTok 的签名直链（`v16-webapp-prime.us.tiktok.com`、`*.tiktok.com/video/tos/`
+  /// 这些）同样认 App UA —— 用户 187 实测就是这个断层：
+  ///
+  ///   播放器（已改成全程 App UA）→ 同一条直链直接播成功
+  ///   下载器（还是网页 UA）      → v16-webapp-prime.us.tiktok.com: HTTP 403
+  ///
+  /// 表现就是「明明能播，但缓存报错；有的又能缓存」——能缓存的那几条恰好
+  /// 命中了 tiktokv 长期接口，其余走网页 UA 全被拒。
+  ///
+  /// 现在：TikTok 的任何地址都用 App UA，与播放器完全一致；抖音仍用网页 UA。
+  static String _uaFor(String url, String webUa, String appUa, {String platform = ''}) {
     if (appUa.isEmpty) return webUa;
+    if (platform == 'tiktok') return appUa;
     final host = _hostOf(url).toLowerCase();
     if (host.contains('tiktokv.com') || host.contains('snssdk.com')) {
       return appUa;
     }
     return webUa;
+  }
+
+  /// 缓存下载收尾埋点：一条事件说清「成没成、走哪条路、用什么 UA、多久」。
+  ///
+  /// 用户报「有的能缓存有的不能」，差异只能落在「走哪条路 + 用什么 UA」上，
+  /// 所以这两项必须进日志；失败时连错误文本一起记，导出的 zip 里能直接看到
+  /// 是 403（CDN 拒）还是超时（网络），不用再靠 toast 猜。
+  static void _diagCacheDone({
+    required String key,
+    required String platform,
+    required bool ok,
+    required String via,
+    required String ua,
+    required Stopwatch sw,
+    String? error,
+  }) {
+    DiagProbe.event('cache-done', <String, Object?>{
+      'key': key,
+      'platform': platform,
+      'ok': ok,
+      'via': via,
+      'uaKind': ua.contains('musically') ? 'app' : 'web',
+      'ms': sw.elapsedMilliseconds,
+      if (error != null && error.isNotEmpty) 'error': error,
+    });
   }
 
   static String _hostOf(String url) {
