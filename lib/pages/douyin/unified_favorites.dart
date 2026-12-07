@@ -1,11 +1,13 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show Timer, unawaited;
 import 'dart:convert';
 
+import 'package:PiliPlus/pages/douyin/cache.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/player_bridge.dart';
 import 'package:PiliPlus/pages/douyin/playlist.dart';
 import 'package:PiliPlus/pages/douyin/queue.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
+import 'package:PiliPlus/pages/douyin/web.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:material_ui/material_ui.dart';
@@ -166,7 +168,7 @@ abstract final class UnifiedFavRepo {
   static int folderCount() => listFolders().length;
 
   static void _push() {
-    unawaited(UnifiedFavSync.push());
+    UnifiedFavSync.schedulePush();
   }
 
   static String createFolder(String name) {
@@ -335,6 +337,17 @@ abstract final class UnifiedFavRepo {
 /// 统一收藏夹的 WebDAV 同步（复用 ShortVideoSync 的同一 WebDAV client）。
 abstract final class UnifiedFavSync {
   static const String _remoteFile = 'unified_favorites.json';
+  static Timer? _pushTimer;
+
+  /// 合并短时间内的多次写：批量移出/加入时每条改动都会触发一次写，
+  /// 并发 PUT 同一文件可能让旧快照覆盖新快照，这里只保留最后一次。
+  static void schedulePush() {
+    _pushTimer?.cancel();
+    _pushTimer = Timer(const Duration(milliseconds: 500), () {
+      _pushTimer = null;
+      unawaited(push());
+    });
+  }
 
   static Future<void> push() async {
     try {
@@ -534,6 +547,14 @@ class UnifiedFolderPage extends StatefulWidget {
 class _UnifiedFolderPageState extends State<UnifiedFolderPage> {
   List<PlaylistItem> _items = [];
   String _name = '收藏夹';
+  bool _selecting = false;
+  final Set<String> _selected = <String>{};
+  bool _caching = false;
+  int _cacheDone = 0;
+  int _cacheTotal = 0;
+
+  bool get _allSelected =>
+      _items.isNotEmpty && _items.every((item) => _selected.contains(item.key));
 
   @override
   void initState() {
@@ -544,11 +565,50 @@ class _UnifiedFolderPageState extends State<UnifiedFolderPage> {
   void _reload() {
     if (!mounted) return;
     final f = UnifiedFavRepo.folderById(widget.folderId);
+    final items = List<PlaylistItem>.of(f?.items ?? const []);
+    final keys = <String>{for (final item in items) item.key};
     setState(() {
-      _items = List<PlaylistItem>.of(f?.items ?? const []);
+      _items = items;
       _name = f?.name ?? '收藏夹';
+      _selected.removeWhere((key) => !keys.contains(key));
+      if (_items.isEmpty) {
+        _selecting = false;
+        _selected.clear();
+      }
     });
   }
+
+  void _setSelecting(bool value) {
+    setState(() {
+      _selecting = value;
+      if (!value) _selected.clear();
+    });
+  }
+
+  void _toggleSelect(PlaylistItem item) {
+    setState(() {
+      if (!_selected.remove(item.key)) {
+        _selected.add(item.key);
+      }
+    });
+  }
+
+  void _toggleAll() {
+    if (_items.isEmpty) return;
+    final all = _allSelected;
+    setState(() {
+      if (all) {
+        _selected.clear();
+      } else {
+        _selected.addAll(_items.map((item) => item.key));
+      }
+    });
+  }
+
+  List<PlaylistItem> _selectedInOrder() => [
+    for (final item in _items)
+      if (_selected.contains(item.key)) item,
+  ];
 
   void _play(int index) {
     final entries = <QueueEntry>[];
@@ -569,40 +629,389 @@ class _UnifiedFolderPageState extends State<UnifiedFolderPage> {
     );
   }
 
+  void _playSelected() {
+    final entries = <QueueEntry>[];
+    for (final item in _items) {
+      if (!_selected.contains(item.key)) continue;
+      final entry = item.toEntry();
+      if (entry != null) entries.add(entry);
+    }
+    if (entries.isEmpty) {
+      SmartDialog.showToast('所选条目里没有可播放的视频');
+      return;
+    }
+    unawaited(openShortVideoQueue(entries, 0, replaceCurrent: true));
+  }
+
   void _remove(PlaylistItem item) {
     UnifiedFavRepo.removeItem(widget.folderId, item.key);
     _reload();
   }
 
+  void _removeSelected() {
+    final selected = _selectedInOrder();
+    if (selected.isEmpty) return;
+    for (final item in selected) {
+      UnifiedFavRepo.removeItem(widget.folderId, item.key);
+    }
+    setState(() {
+      _selecting = false;
+      _selected.clear();
+    });
+    _reload();
+    SmartDialog.showToast('已移出 ${selected.length} 条');
+  }
+
+  void _addSelectedToPlaylist() {
+    final selected = _selectedInOrder();
+    if (selected.isEmpty) return;
+    final added = ShortVideoPlaylistRepo.add(selected);
+    if (added == 0) {
+      SmartDialog.showToast('这些已经在播放列表里了');
+      return;
+    }
+    final skipped = selected.length - added;
+    SmartDialog.showToast(
+      skipped > 0
+          ? '已加入播放列表 $added 条，$skipped 条重复已跳过'
+          : '已加入播放列表 $added 条',
+    );
+  }
+
+  Future<void> _addSelectedToFolder() async {
+    final selected = _selectedInOrder();
+    if (selected.isEmpty) return;
+    final folderId = await pickUnifiedFolder(context);
+    if (folderId == null || !mounted) return;
+    final added = UnifiedFavRepo.addItems(folderId, selected);
+    if (added == 0) {
+      SmartDialog.showToast('这些已经在目标收藏夹里了');
+      return;
+    }
+    final skipped = selected.length - added;
+    SmartDialog.showToast(
+      skipped > 0
+          ? '已加入收藏夹 $added 条，$skipped 条重复已跳过'
+          : '已加入收藏夹 $added 条',
+    );
+  }
+
+  Future<void> _cacheSelected() async {
+    if (_caching) {
+      SmartDialog.showToast('正在缓存中');
+      return;
+    }
+    final selected = _selectedInOrder();
+    if (selected.isEmpty) {
+      SmartDialog.showToast('先选几条');
+      return;
+    }
+    final videos = <ShortVideo>[
+      for (final item in selected)
+        if (item.type == 'short' && item.short != null) item.short!,
+    ];
+    final skippedUnsupported = selected.length - videos.length;
+    if (videos.isEmpty) {
+      SmartDialog.showToast('所选条目里没有可缓存的抖音/TikTok 视频');
+      return;
+    }
+    ShortVideoMediaCache.beginManualCache(videos.map((video) => video.key));
+    setState(() {
+      _caching = true;
+      _cacheDone = 0;
+      _cacheTotal = videos.length;
+    });
+    var ok = 0;
+    var skipped = 0;
+    var failed = 0;
+    var stopped = 0;
+    var interrupted = false;
+    final limit = ShortVideoMediaCache.limitBytes;
+    final cookies = <String, String>{};
+    try {
+      for (var i = 0; i < videos.length; i++) {
+        if (!mounted) break;
+        final video = videos[i];
+        final existing = await ShortVideoMediaCache.localPath(
+          video,
+          track: false,
+        );
+        if (existing != null) {
+          skipped++;
+          if (mounted) setState(() => _cacheDone = i + 1);
+          continue;
+        }
+        if (await ShortVideoMediaCache.size() >= limit) {
+          stopped = videos.length - i;
+          break;
+        }
+        final platform =
+            ShortVideoPlatform.fromId(video.platform) ??
+            ShortVideoPlatform.douyin;
+        var cookie = cookies[platform.cookieDomainNeedle];
+        if (cookie == null) {
+          cookie = await ShortVideoWeb.cookieHeader(
+            platform.cookieDomainNeedle,
+          );
+          cookies[platform.cookieDomainNeedle] = cookie;
+        }
+        final stable = stableUrls(
+          video,
+          quality: stableQualityForCurrentDevice(),
+        );
+        final urls = <String>[
+          if (platform == ShortVideoPlatform.tiktok) ...stable,
+          if (video.playUrl.isNotEmpty) video.playUrl,
+          if (platform != ShortVideoPlatform.tiktok) ...stable,
+        ];
+        final result = await ShortVideoMediaCache.download(
+          video,
+          urls: urls,
+          userAgent: platform.userAgent,
+          referer: platform.referer,
+          cookie: cookie,
+          appUserAgent: platform == ShortVideoPlatform.tiktok
+              ? tiktokAppUserAgent
+              : '',
+        );
+        if (!mounted) break;
+        if (result.ok) {
+          final saved = await ShortVideoMediaCache.localPath(
+            video,
+            track: false,
+          );
+          if (saved != null) {
+            ok++;
+          } else {
+            failed++;
+          }
+        } else {
+          failed++;
+        }
+        if (mounted) setState(() => _cacheDone = i + 1);
+      }
+      await ShortVideoMediaCache.enforceLimit();
+    } catch (_) {
+      interrupted = true;
+    } finally {
+      ShortVideoMediaCache.endManualCache();
+    }
+    if (!mounted) return;
+    setState(() {
+      _caching = false;
+      _cacheDone = 0;
+      _cacheTotal = 0;
+    });
+    final notes = <String>[
+      '新增 $ok 条',
+      if (skipped > 0) '已有 $skipped 条',
+      if (failed > 0) '失败 $failed 条',
+      if (stopped > 0) '上限已满剩 $stopped 条',
+      if (skippedUnsupported > 0) '跳过非短视频 $skippedUnsupported 条',
+    ];
+    SmartDialog.showToast(
+      interrupted
+          ? '缓存中断，成功 $ok 条${skipped > 0 ? '，已有 $skipped 条' : ''}'
+          : '缓存完成：${notes.join('，')}',
+    );
+  }
+
+  ButtonStyle _batchButtonStyle({Color? foregroundColor}) =>
+      OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const Size(0, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        foregroundColor: foregroundColor,
+      );
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final selectedCount = _selected.length;
+    final bottomBar = _caching
+        ? SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.download_for_offline_outlined,
+                    size: 18,
+                    color: theme.colorScheme.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '缓存中 $_cacheDone/$_cacheTotal',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          )
+        : _selecting
+        ? (selectedCount == 0
+              ? null
+              : SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '已选 $selectedCount 条',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: theme.colorScheme.primary,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: _cacheSelected,
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                tapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                                minimumSize: const Size(0, 34),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                              ),
+                              icon: const Icon(
+                                Icons.download_for_offline_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('批量缓存'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _removeSelected,
+                              style: _batchButtonStyle(
+                                foregroundColor: theme.colorScheme.error,
+                              ),
+                              icon: const Icon(
+                                Icons.remove_circle_outline,
+                                size: 18,
+                              ),
+                              label: Text('移出 $selectedCount 条'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _addSelectedToPlaylist,
+                              style: _batchButtonStyle(),
+                              icon: const Icon(Icons.playlist_add, size: 18),
+                              label: const Text('加入播放列表'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _addSelectedToFolder,
+                              style: _batchButtonStyle(),
+                              icon: const Icon(
+                                Icons.drive_file_move_outline,
+                                size: 18,
+                              ),
+                              label: const Text('加入收藏夹'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _playSelected,
+                              style: _batchButtonStyle(),
+                              icon: const Icon(Icons.playlist_play, size: 18),
+                              label: Text('播放所选 $selectedCount 条'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ))
+        : SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              child: FilledButton.icon(
+                onPressed: _items.isEmpty ? null : () => _play(0),
+                icon: const Icon(Icons.play_arrow),
+                label: Text('播放全部 ${_items.length} 条'),
+              ),
+            ),
+          );
     return Scaffold(
-      appBar: AppBar(title: Text('$_name（${_items.length}）')),
+      appBar: AppBar(
+        title: Text('$_name（${_items.length}）'),
+        actions: [
+          if (_selecting)
+            TextButton(
+              onPressed: _items.isEmpty ? null : _toggleAll,
+              child: Text(_allSelected ? '取消全选' : '全选'),
+            ),
+          IconButton(
+            tooltip: _selecting ? '退出多选' : '多选',
+            onPressed: _items.isEmpty && !_selecting
+                ? null
+                : () => _setSelecting(!_selecting),
+            icon: Icon(_selecting ? Icons.close : Icons.checklist),
+          ),
+        ],
+      ),
       body: _items.isEmpty
           ? Center(child: Text('这个收藏夹还是空的', style: theme.textTheme.bodyMedium))
           : ListView.builder(
               itemCount: _items.length,
               itemBuilder: (c, i) {
                 final item = _items[i];
+                final checked = _selected.contains(item.key);
                 return ListTile(
-                  onTap: () => _play(i),
-                  leading: ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: SizedBox(
-                      width: 48,
-                      height: 64,
-                      child: item.cover.isEmpty
-                          ? Container(color: theme.dividerColor.withValues(alpha: 0.1))
-                          : Image.network(
-                              item.cover,
-                              fit: BoxFit.cover,
-                              cacheWidth: 180,
-                              errorBuilder: (_, _, _) => Container(
-                                color: theme.dividerColor.withValues(alpha: 0.1),
-                              ),
-                            ),
-                    ),
+                  selected: _selecting && checked,
+                  onTap: () => _selecting ? _toggleSelect(item) : _play(i),
+                  onLongPress: () {
+                    if (!_selecting) _setSelecting(true);
+                    _toggleSelect(item);
+                  },
+                  leading: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_selecting)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: Icon(
+                            checked
+                                ? Icons.check_circle
+                                : Icons.radio_button_unchecked,
+                            size: 22,
+                            color: checked
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: SizedBox(
+                          width: 48,
+                          height: 64,
+                          child: item.cover.isEmpty
+                              ? Container(
+                                  color: theme.dividerColor.withValues(
+                                    alpha: 0.1,
+                                  ),
+                                )
+                              : Image.network(
+                                  item.cover,
+                                  fit: BoxFit.cover,
+                                  cacheWidth: 180,
+                                  errorBuilder: (_, _, _) => Container(
+                                    color: theme.dividerColor.withValues(
+                                      alpha: 0.1,
+                                    ),
+                                  ),
+                                ),
+                        ),
+                      ),
+                    ],
                   ),
                   title: Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                   subtitle: Text(
@@ -611,26 +1020,21 @@ class _UnifiedFolderPageState extends State<UnifiedFolderPage> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  trailing: IconButton(
-                    tooltip: '移出',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => _remove(item),
-                    icon: const Icon(Icons.remove_circle_outline, size: 18),
-                  ),
+                  trailing: _selecting
+                      ? null
+                      : IconButton(
+                          tooltip: '移出',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => _remove(item),
+                          icon: const Icon(
+                            Icons.remove_circle_outline,
+                            size: 18,
+                          ),
+                        ),
                 );
               },
             ),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-          child: FilledButton.icon(
-            onPressed: _items.isEmpty ? null : () => _play(0),
-            icon: const Icon(Icons.play_arrow),
-            label: Text('播放全部 ${_items.length} 条'),
-          ),
-        ),
-      ),
+      bottomNavigationBar: bottomBar,
     );
   }
 }
