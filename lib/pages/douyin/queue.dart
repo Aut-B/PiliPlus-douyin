@@ -626,7 +626,7 @@ Future<QueueMedia?> _resolveBili(String bvid, {int? cid}) async {
     if (videos == null || videos.isEmpty) return null;
     // supportFormats 是「按画质列可用编码」的表，接口偶发不给。
     // 它为空不代表没有流：dash.video 里本来就有可用地址，旧实现直接取
-    // videos.first.baseUrl 也能播。所以这里只把它当「优选依据」，
+    // 第一条的 baseUrl 也能播。所以这里只把它当「优选依据」，
     // 缺失时退回按画质 id 挑，绝不能让整条 B 站视频被跳过。
     final supportFormats = response.supportFormats;
     final hasFormats = supportFormats != null && supportFormats.isNotEmpty;
