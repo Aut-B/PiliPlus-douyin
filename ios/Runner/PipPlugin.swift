@@ -1356,12 +1356,12 @@ private final class PipSession: NSObject {
         && Self.needsDownscale(
           width: CVPixelBufferGetWidth(source),
           height: CVPixelBufferGetHeight(source),
-          target: fallbackRenderSize
+          target: self.downscaleTarget(fallback: fallbackRenderSize)
         )
       if liteDownscale,
         let scaled = self.downscaleCopy(
           source,
-          target: fallbackRenderSize,
+          target: self.downscaleTarget(fallback: fallbackRenderSize),
           stage: &stage
         )
       {
@@ -1632,6 +1632,34 @@ private final class PipSession: NSObject {
     }
     return String(format: "0x%08X", format)
   }
+
+  /// 降采样的目标尺寸。
+  ///
+  /// 优先用 PiP 小窗的真实渲染尺寸（`didTransitionToRenderSize` 给的），
+  /// 它才是「小窗实际需要多少像素」的正确答案。
+  ///
+  /// 拿不到时（部分机型一直给 0）才退化到 `fallback`（sourceView 的 bounds）。
+  /// 但那个 bounds 是播放页上那块视频视图的大小（约 390pt），拿它当目标会
+  /// 把 1080p 源判成「超了 1.5 倍」而压到 ~1170px——高配机上这是纯损失清晰度。
+  /// 所以高配机在拿不到真实尺寸时干脆不降（返回 .zero，needsDownscale 会放行
+  /// 直拷）；只有低内存机才接受 fallback 这个粗略参照。
+  private func downscaleTarget(fallback: CGSize) -> CGSize {
+    if renderSize.width > 0, renderSize.height > 0 {
+      return renderSize
+    }
+    if Self.isLowMemoryDevice {
+      return fallback
+    }
+    return .zero
+  }
+
+  /// 是否低内存设备（6S 那类 ≤2.6GB），与 Dart 侧 ShortVideoPerf.lowMemory 同阈值。
+  ///
+  /// 一次性算好：`physicalMemory` 是常量，不必每帧问。
+  private static let isLowMemoryDevice: Bool = {
+    let bytes = ProcessInfo.processInfo.physicalMemory
+    return bytes <= UInt64(2_600_000_000)
+  }()
 
   /// 179: 判断轻量模式是否值得先降采样再拷。
   /// 只有「源明显大于目标」时才做——小分辨率源照旧直拷，避免白白缩放。

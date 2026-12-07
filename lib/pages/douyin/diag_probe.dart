@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/rootscan.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
@@ -228,18 +229,49 @@ abstract final class DiagProbe {
   /// 配合原生 `pip-frame-health` 可区分「没有新帧」与「页内根本没消费」。
   static bool pipFrameKeepAlive = false;
 
-  /// 诊断：PiP 轻量模式。默认开启；关闭后回到源分辨率渲染路径，便于 A/B。
+  /// 诊断：PiP 轻量模式（PiP 喂帧时先降采样再拷贝）。
+  ///
+  /// 它只该在低内存机（6S 那类，≤2.6GB）上开：那里降采样是把单帧拷贝量从
+  /// 8MB 压到 <1MB 的保命手段。高配机上开了纯属白白损失清晰度——PiP 小窗
+  /// 会和播放页明显不一样糊。
+  ///
+  /// 所以默认值按设备给：低内存机 true，其余 false。
+  /// 但老用户手机上可能已经存了 true，光改默认值压不住，读取时还要按设备
+  /// 强制一次（见 [pipLiteMode]）。
+  static bool get _pipLiteDefault => ShortVideoPerf.lowMemory;
+
+  /// 诊断：PiP 轻量模式。
+  ///
+  /// 高配机一律 false——用户铁律是「高配机 PiP 必须原画质」，这个开关不是
+  /// 给它们准备的。低内存机才读用户设置（允许手动关掉做 A/B）。
   static bool get pipLiteMode {
+    if (!ShortVideoPerf.lowMemory) return false;
     try {
-      return GStorage.setting.get(_kPipLiteModeKey, defaultValue: true);
+      return GStorage.setting.get(
+        _kPipLiteModeKey,
+        defaultValue: _pipLiteDefault,
+      );
     } catch (_) {
-      return true;
+      return _pipLiteDefault;
     }
   }
 
   static Future<void> setPipLiteMode(bool value) async {
     try {
       await GStorage.setting.put(_kPipLiteModeKey, value);
+    } catch (_) {}
+  }
+
+  /// 把高配机上残留的 `douyinPipLiteMode=true` 清掉一次。
+  ///
+  /// 老版本默认开、且写盘过，升级上来的高配机会被旧值卡住继续降采样。
+  /// 这里只在高配机上做，低内存机不动（那边 true 是想要的行为）。
+  static Future<void> reconcilePipLiteMode() async {
+    try {
+      if (ShortVideoPerf.lowMemory) return;
+      final stored = GStorage.setting.get(_kPipLiteModeKey);
+      if (stored == null) return;
+      await GStorage.setting.put(_kPipLiteModeKey, false);
     } catch (_) {}
   }
 

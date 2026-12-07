@@ -631,7 +631,16 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     _syncFrameConsumer('init');
     // B 站首帧预算要按机型分档（6S 12s / 其它 8s）；这里只问一次原生内存，
     // 之后同步读 ShortVideoPerf.lowMemory，不在看门狗路径上 await。
-    unawaited(ShortVideoPerf.ensureProbed());
+    unawaited(ShortVideoPerf.ensureProbed().then((_) async {
+      // lowMemory 探测完才有意义：高配机上要顺手把老版本留下的
+      // douyinPipLiteMode=true 清掉，否则 PiP 会继续降采样糊。
+      await DiagProbe.reconcilePipLiteMode();
+      if (!mounted) return;
+      final resolved = DiagProbe.pipLiteMode;
+      if (resolved == _pipLite) return;
+      _pipLite = resolved;
+      unawaited(_pushPipLiteMode(resolved));
+    }));
     _scheduleChromeHide();
     _syncSystemChrome();
     unawaited(_primeBrightness());
