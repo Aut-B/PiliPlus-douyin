@@ -60,6 +60,17 @@ const Map<String, String> _mpvAliases = <String, String>{
 
 const String kDiagPlaybackFile = 'diag_playback.log';
 
+/// 缓存链路的独立日志。
+///
+/// 为什么不能和播放日志共用：播放页 `startSession()` 会走
+/// `_resetRunArtifacts()` 把 `diag_playback.log` 清空重写。而用户的实际
+/// 操作顺序是「先点缓存（失败）→ 再打开视频看 → 再导出」，缓存那几行
+/// 正好在打开视频那一刻被抹掉，于是导出的包里永远只有播放段、看不到
+/// cache-fail 的原因（iPad TikTok 缓存失败取证就栽在这里）。
+///
+/// 这里改成独立 append-only 文件：播放会话重置不碰它，只按体积滚动。
+const String kDiagCacheFile = 'diag_cache.log';
+
 /// PiP 轻量模式的持久化 key。放在 diag_probe 里是因为它属于诊断 A/B 开关，
 /// 不额外扩展全局设置键表。
 const String _kPipLiteModeKey = 'douyinPipLiteMode';
@@ -150,6 +161,16 @@ abstract final class DiagProbe {
 
   /// 已落盘的 diag_playback.log 字节数；-1 表示尚未探测。
   static int _playbackBytes = -1;
+
+  /// 缓存日志自己的写入链与缓冲：与播放日志分开，互不阻塞。
+  ///
+  /// 播放日志走 [_writeChain] / [_writeBuffer]，会被 `startSession()` 重置；
+  /// 缓存日志走这一对，只在导出前 flush，保证「先缓存失败、后开视频、
+  /// 再导出」的包里仍然有 cache-fail 那一行。
+  static Future<void> _cacheWriteChain = Future<void>.value();
+  static final List<String> _cacheWriteBuffer = <String>[];
+  static Timer? _cacheFlushTimer;
+  static int _cacheBytes = -1;
 
   /// 本页会话内的 open 序号与按来源统计。`stop()` 时汇总成
   /// `session-summary`，用来直接对比自动连播与手动选播。
@@ -666,6 +687,65 @@ abstract final class DiagProbe {
     _append(tag, fields);
   }
 
+  /// 缓存链路专用入口：写 [kDiagCacheFile]，不受播放会话重置影响。
+  ///
+  /// 缓存与播放是两条独立取证线——缓存可以在收藏页触发、播放页一开就会
+  /// 重置播放日志，共用一份文件必然丢缓存证据。这里单独一条写入链，
+  /// 除体积滚动外不做任何清理。
+  static void cacheEvent(String tag, Map<String, Object?> fields) {
+    if (!kDiagEnabled) return;
+    // 缓存可以在还没开过任何播放会话时触发（收藏页点缓存），此时 `_runId`
+    // 还是空的。空 runId 会让导出后无法按轮次过滤，也会和后面真正开播那
+    // 一轮混在一起，所以这里按 [_append] 的同一规则补一个。
+    if (_runId.isEmpty) {
+      _runSeq += 1;
+      _runId =
+          '${DateTime.now().millisecondsSinceEpoch}-'
+          '${_runSeq.toString().padLeft(3, '0')}';
+    }
+    final line = jsonEncode(<String, Object?>{
+      't': DateTime.now().millisecondsSinceEpoch,
+      'tag': tag,
+      'runId': _runId,
+      ...fields,
+    });
+    _cacheWriteBuffer.add(line);
+    if (_cacheWriteBuffer.length >= _writeBatchLines) {
+      _flushCacheBuffer();
+    } else {
+      _cacheFlushTimer ??= Timer(
+        const Duration(milliseconds: _writeFlushDelayMs),
+        _flushCacheBuffer,
+      );
+    }
+  }
+
+  static void _flushCacheBuffer() {
+    _cacheFlushTimer?.cancel();
+    _cacheFlushTimer = null;
+    if (_cacheWriteBuffer.isEmpty) return;
+    final chunk = '${_cacheWriteBuffer.join('\n')}\n';
+    _cacheWriteBuffer.clear();
+    _cacheWriteChain = _cacheWriteChain.then((_) => _writeCacheChunk(chunk));
+  }
+
+  static Future<void> _writeCacheChunk(String chunk) async {
+    try {
+      final dir = await _docDir();
+      final file = File('${dir.path}/$kDiagCacheFile');
+      if (_cacheBytes < 0) {
+        _cacheBytes = file.existsSync() ? file.lengthSync() : 0;
+      }
+      await file.writeAsString(chunk, mode: FileMode.append, flush: true);
+      _cacheBytes += utf8.encode(chunk).length;
+      // 缓存事件量级远小于逐帧日志，给到 2MB 足够；超了同样只留后半段，
+      // 保持 JSONL 完整（丢第一行残片）。
+      if (_cacheBytes > 2 * 1024 * 1024) {
+        _cacheBytes = await _rotateLogFile(file, 1024 * 1024);
+      }
+    } catch (_) {}
+  }
+
   /// App 回到前台时登记一次 resume，供网络失败取证计算 msSinceResume /
   /// firstAfterResume；不参与任何网络决策。
   static void noteResume(int atMs, {required bool longIdle}) {
@@ -976,6 +1056,7 @@ abstract final class DiagProbe {
       for (final name in <String>[
         'pip_trace.log',
         kDiagPlaybackFile,
+        kDiagCacheFile,
         PiliRootScan.fileName,
         'ui_hierarchy.txt',
       ]) {
@@ -1471,15 +1552,19 @@ abstract final class DiagProbe {
   }
 
   /// 超过上限时只保留末尾约一半，并丢掉第一行残片，保证 JSONL 完整。
-  static Future<int> _rotatePlaybackLog(File file) async {
+  static Future<int> _rotatePlaybackLog(File file) =>
+      _rotateLogFile(file, _playbackLogKeepBytes);
+
+  /// 通用 JSONL 滚动：保留末尾 [keepBytes]，并丢掉第一行残片。
+  static Future<int> _rotateLogFile(File file, int keepBytes) async {
     try {
       final length = await file.length();
-      if (length <= _playbackLogKeepBytes) return length;
+      if (length <= keepBytes) return length;
       final raf = await file.open(mode: FileMode.read);
       List<int> tail;
       try {
-        await raf.setPosition(length - _playbackLogKeepBytes);
-        tail = await raf.read(_playbackLogKeepBytes);
+        await raf.setPosition(length - keepBytes);
+        tail = await raf.read(keepBytes);
       } finally {
         await raf.close();
       }
@@ -1497,10 +1582,17 @@ abstract final class DiagProbe {
   }
 
   /// 导出前/退出时把缓冲刷干净。
+  ///
+  /// 两条链都要刷：播放日志一条、缓存日志一条。缓存失败往往发生在播放页
+  /// 之前，导出时必须把那条链也等干净，否则包里照样缺 cache-fail。
   static Future<void> flush() async {
     _flushBuffer();
+    _flushCacheBuffer();
     try {
       await _writeChain;
+    } catch (_) {}
+    try {
+      await _cacheWriteChain;
     } catch (_) {}
   }
 

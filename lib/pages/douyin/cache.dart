@@ -286,7 +286,7 @@ abstract final class ShortVideoMediaCache {
     // 而 diag 里连一次缓存尝试都看不到——失败只弹了 toast。这里把
     // start / ok / fail 全部落盘，失败带每个候选地址的具体错误。
     final sw = Stopwatch()..start();
-    DiagProbe.event('cache-start', <String, Object?>{
+    DiagProbe.cacheEvent('cache-start', <String, Object?>{
       'key': key,
       'platform': video.platform,
       'urlCount': urls.length,
@@ -295,7 +295,7 @@ abstract final class ShortVideoMediaCache {
     try {
       final existing = await _existingPath(video);
       if (existing != null) {
-        DiagProbe.event('cache-skip', <String, Object?>{'key': key});
+        DiagProbe.cacheEvent('cache-skip', <String, Object?>{'key': key});
         return ShortVideoDownload(path: existing);
       }
       final target = await _fileFor(video);
@@ -607,7 +607,7 @@ abstract final class ShortVideoMediaCache {
     String? error,
     int bytes = 0,
   }) {
-    DiagProbe.event('cache-done', <String, Object?>{
+    DiagProbe.cacheEvent('cache-done', <String, Object?>{
       'key': key,
       'platform': platform,
       'ok': ok,

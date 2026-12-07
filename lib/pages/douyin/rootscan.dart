@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show PlatformDispatcher;
 
+import 'package:PiliPlus/pages/douyin/auto_cache.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:flutter/services.dart';
@@ -65,6 +66,18 @@ abstract final class PiliRootScan {
     // 二、解码指标：放在 3 秒原生采样之后读，播放器此时通常已起播，
     // 才拿得到真实的 hwdec / 分辨率 / 丢帧数。
     report['mpv'] = DiagProbe.snapshot();
+
+    // 二·五、自动缓存失败原因。
+    //
+    // 以前这份 JSON 完全没引用过 ShortVideoAutoCache，于是「后台自动缓存
+    // 失败」这条线上从来没留下过任何证据：用户只看到收藏项没缓存上，却拿
+    // 不到失败原因（HTTP 状态码 / 异常类名）。这里把内存里的失败表整份带上，
+    // 和 mpv 指标落在同一份 JSON 里，一眼能对上是哪条视频、错在什么。
+    try {
+      report['autoCache'] = ShortVideoAutoCache.snapshot();
+    } catch (error) {
+      report['autoCache'] = {'error': '$error'};
+    }
 
     // 三、Dart 层
     report['dart'] = await _dartSnapshot();
