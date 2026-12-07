@@ -128,7 +128,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   /// 播放中是否已武装 iOS 自动画中画（按 Home 自动起小窗）。
   bool _pipAutoArmed = false;
 
-  /// 本次武装是否已显式请求原生启动，inactive/paused/hidden 连续回调只认第一次。
+  /// 本次武装是否已显式请求原生启动，paused/hidden 连续回调只认第一次。
   bool _pipStartRequested = false;
 
   /// 退后台导致的自动暂停不能当作手动暂停，否则会拆掉刚发起的画中画请求。
@@ -225,7 +225,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         introController.cancelTimer();
         ctr.showDanmaku = false;
       }
-      if (state == .inactive || state == .paused || state == .hidden) {
+      if (state == .paused || state == .hidden) {
         // 兜底：若播放已开始但页面没赶上 playing 回调，这里补一次武装再请求。
         _armPipAutoEnter();
         _requestPipAutoEnter();

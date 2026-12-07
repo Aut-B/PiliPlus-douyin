@@ -139,8 +139,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 是否已武装 iOS 自动画中画（播放中按 Home 自动起小窗）。
   bool _pipAutoArmed = false;
 
-  /// 本次 arm 是否已显式请求原生启动 PiP。inactive / hidden / paused
-  /// 会连续回调，只认第一次，避免重复下发。
+  /// 本次 arm 是否已显式请求原生启动 PiP。paused / hidden 会连续回调，
+  /// 只认第一次，避免重复下发。
   bool _pipStartRequested = false;
 
   /// 固定在实例上的回调引用，收尾时只清自己，避免误清下一个播放页。
@@ -4168,8 +4168,6 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'pipActive': IOSPipHelper.isActive,
         'keepAlive': _bgKeepAliveApplied,
       });
-    } else if (state == AppLifecycleState.inactive) {
-      _requestPipAutoEnterOnBackground('inactive');
     } else if (state == AppLifecycleState.resumed) {
       _appPaused = false;
       // 上一次后台请求可能失败（原生 2s 兜底会回 active:false）；回到前台
