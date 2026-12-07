@@ -68,10 +68,8 @@ final class PipPlugin: NSObject, FlutterPlugin {
       // The engine calls this on the platform thread, but keep the hop so
       // session state is only touched on main.
       DispatchQueue.main.async {
-        guard #available(iOS 15.0, *), let session = self?.session,
-          session.textureId == textureId
-        else { return }
-        session.surfaceSourceUnregistered()
+        guard #available(iOS 15.0, *), let session = self?.session else { return }
+        session.textureUnregistered(textureId)
       }
     }
     TextureTracker.onTextureRegistered = { [weak self] textureId in
@@ -79,13 +77,7 @@ final class PipPlugin: NSObject, FlutterPlugin {
       // 自动把源切到新纹理，否则会一直冻在旧 id 的最后一帧。
       DispatchQueue.main.async {
         guard #available(iOS 15.0, *), let session = self?.session else { return }
-        guard session.textureId != textureId, session.pipActiveOrHolding else {
-          return
-        }
-        PipTrace.log(
-          "pip-surface: auto-retarget on texture-registered \(session.textureId) -> \(textureId)"
-        )
-        session.retarget(to: textureId, reason: "texture-registered")
+        session.textureRegistered(textureId)
       }
     }
   }
@@ -370,6 +362,18 @@ private final class PipSession: NSObject {
   /// Main thread: whether the last successfully enqueued frame is still on
   /// screen (diagnostics + hold bookkeeping).
   private var hasRetainedSurfaceFrame = false
+  /// Dimensions of the last enqueued frame, for `pip-surface` diagnostics.
+  private var retainedSurfaceFrameWidth = 0
+  private var retainedSurfaceFrameHeight = 0
+  /// New texture seen while the old one is still alive. Adopt it only after
+  /// the old source unregisters, so an unrelated registration cannot steal
+  /// the PiP surface and blank it.
+  private var pendingTextureId: Int64?
+  /// Diagnostics: texture switches that happened while PiP was visible.
+  private var retargetDuringPipCount = 0
+  /// Diagnostics: subset of the above while AVKit reported the PiP window
+  /// actually on screen (not just an armed session).
+  private var retargetDuringVisiblePipCount = 0
 
   var autoEnter = false {
     didSet { updateAutoEnter() }
@@ -513,6 +517,8 @@ private final class PipSession: NSObject {
   private var lastSurfacePixelBuffer: CVPixelBuffer?
   /// Set once any frame has been enqueued since the current hold started.
   private var replayBlocked = false
+  /// Guards `repaintRetainedFrame` from recursing through `enqueue`.
+  private var isRepaintingHeldFrame = false
   /// Size of the PiP window in pixels, zero until known.
   private var renderSize = CGSize.zero
 
@@ -683,13 +689,16 @@ private final class PipSession: NSObject {
     let durationMs = (args["duration"] as? NSNumber)?.int64Value
     if let value = args["isPlaying"] as? Bool {
       // While a hold timed out the presentation is paused on purpose; a Dart
-      // position tick must not silently unpause it. A real pause clears the
-      // auto-pause so the hold end will not resume playback later.
-      if !(surfaceHeld && holdAutoPaused) {
+      // position tick must not silently unpause it. This also covers the
+      // terminal stalled state where surfaceHeld has already been cleared.
+      // A real pause clears the auto-pause so the hold end will not resume
+      // playback later.
+      if !holdAutoPaused {
         isPlaying = value
       }
       if !value {
         holdAutoPaused = false
+        isPlaying = false
       }
     }
     if let value = args["isBuffering"] as? Bool { isBuffering = value }
@@ -819,6 +828,13 @@ private final class PipSession: NSObject {
     if needsSurfaceHold {
       beginSurfaceHold(reason: "retarget")
     }
+    if controller.isPictureInPictureActive || isActive {
+      retargetDuringPipCount += 1
+    }
+    if controller.isPictureInPictureActive {
+      retargetDuringVisiblePipCount += 1
+    }
+    pendingTextureId = nil
     textureId = newTextureId
     // The new texture has not delivered a frame yet. Without this reset both
     // startIfPending() and the background auto-enter path would keep acting on
@@ -845,17 +861,84 @@ private final class PipSession: NSObject {
     }
     PipTrace.log(
       "retarget: \(previous) -> \(newTextureId) reason=\(reason) "
-        + "pipActive=\(controller.isPictureInPictureActive) hold=\(surfaceHeld)"
+        + "pipActive=\(controller.isPictureInPictureActive) hold=\(surfaceHeld) "
+        + "pipRetargets=\(retargetDuringPipCount)"
     )
     logSurface("retarget", reason: reason)
     frameAvailable(force: true)
   }
 
+  /// Called for every texture registration. The current source may be a player
+  /// instance that is about to be replaced: keep showing its frames until it
+  /// actually unregisters instead of jumping to a texture that may not have a
+  /// frame yet (or may belong to an unrelated video).
+  func textureRegistered(_ newTextureId: Int64) {
+    guard newTextureId != textureId else {
+      // The id we already retargeted to has just become registered. A
+      // retarget can happen before the engine finishes registering the new
+      // texture, in which case the force frame was dropped; pull it again.
+      guard needsSurfaceHold else { return }
+      PipTrace.log(
+        "pip-surface: source-registered texture=\(newTextureId) "
+          + "pipActive=\(controller.isPictureInPictureActive) hold=\(surfaceHeld)"
+      )
+      logSurface("source-registered", reason: "texture-registered")
+      frameAvailable(force: true)
+      return
+    }
+    guard wantsSurfaceSource else { return }
+    if TextureTracker.texture(for: textureId) != nil && !surfaceHeld {
+      pendingTextureId = newTextureId
+      PipTrace.log(
+        "pip-surface: defer-retarget old=\(textureId) new=\(newTextureId) "
+          + "old-alive=YES"
+      )
+      logSurface("defer-retarget", reason: "old-alive")
+      return
+    }
+    pendingTextureId = nil
+    PipTrace.log(
+      "pip-surface: auto-retarget on texture-registered \(textureId) -> \(newTextureId)"
+    )
+    retarget(to: newTextureId, reason: "texture-registered")
+  }
+
   /// Called when the engine unregisters a texture. If it was the current PiP
   /// source, hold the last frame instead of letting the surface go empty.
-  func surfaceSourceUnregistered() {
-    guard needsSurfaceHold else { return }
-    beginSurfaceHold(reason: "texture-unregistered")
+  func textureUnregistered(_ unregisteredId: Int64) {
+    // The engine calls this before the id actually leaves its registry, so a
+    // `sourceAlive=YES` on the hold-start line right after this one only means
+    // "not removed yet", not "still usable". This line makes that explicit.
+    PipTrace.log(
+      "pip-surface: source-unregister texture=\(unregisteredId) current=\(textureId) "
+        + "pipActive=\(controller.isPictureInPictureActive ? "YES" : "NO") "
+        + "hold=\(surfaceHeld ? "YES" : "NO")"
+    )
+    if pendingTextureId == unregisteredId {
+      pendingTextureId = nil
+      PipTrace.log(
+        "pip-surface: dropped pending texture=\(unregisteredId) (unregistered)"
+      )
+    }
+    guard unregisteredId == textureId else { return }
+    if needsSurfaceHold {
+      beginSurfaceHold(reason: "texture-unregistered")
+    }
+    adoptPendingTexture(reason: "texture-unregistered")
+  }
+
+  /// Switch to a texture that registered while the old source was still
+  /// alive. Only called once the old source is gone, so there is no surface
+  /// to steal and no frame source to abandon.
+  private func adoptPendingTexture(reason: String) {
+    guard let pending = pendingTextureId, pending != textureId,
+      TextureTracker.texture(for: pending) != nil
+    else { return }
+    pendingTextureId = nil
+    PipTrace.log(
+      "pip-surface: adopt pending texture=\(pending) reason=\(reason)"
+    )
+    retarget(to: pending, reason: reason)
   }
 
   /// PiP 窗口正在显示，或 surface 正 hold 着最后一帧：此时源纹理一旦换新，
@@ -863,6 +946,14 @@ private final class PipSession: NSObject {
   /// 窗口只剩 hold 的最后一帧（有声无画）。
   var pipActiveOrHolding: Bool {
     controller.isPictureInPictureActive || surfaceHeld
+  }
+
+  /// A source is wanted now, or will be wanted as soon as the app backgrounds.
+  /// Foreground arming alone is not enough: adopting an arbitrary texture
+  /// registration there could steal the surface from an unrelated widget.
+  private var wantsSurfaceSource: Bool {
+    isActive || pipActiveOrHolding || pendingStart || pipStartRequested
+      || (autoEnter && UIApplication.shared.applicationState != .active)
   }
 
   private var needsSurfaceHold: Bool {
@@ -877,7 +968,7 @@ private final class PipSession: NSObject {
     // but only if the engine still owns that id. A dead id must not clear the
     // deferred teardown: there would be no source left behind the window.
     guard TextureTracker.texture(for: textureId) != nil else {
-      surfaceSourceUnregistered()
+      textureUnregistered(textureId)
       return
     }
     pendingTeardown = false
@@ -948,21 +1039,25 @@ private final class PipSession: NSObject {
   }
 
   /// Ends a hold and resumes playback when the hold auto-paused it.
+  /// `holdAutoPaused` survives the terminal stalled state (where
+  /// `surfaceHeld` has already been cleared), so the first frame from the new
+  /// source still resumes the presentation instead of leaving PiP paused.
   private func endSurfaceHold(reason: String) {
-    guard surfaceHeld else { return }
+    guard surfaceHeld || holdAutoPaused else { return }
     let wasAutoPaused = holdAutoPaused
     surfaceHeld = false
+    holdAutoPaused = false
     surfaceEpoch &+= 1
     logSurface("hold-end", reason: reason)
     if wasAutoPaused {
-      holdAutoPaused = false
       resumePlaybackAfterHold(reason: reason)
     }
   }
 
   /// Ends a hold without resuming (PiP stopped / session is going away).
   private func cancelSurfaceHold(reason: String) {
-    guard surfaceHeld else { return }
+    pendingTextureId = nil
+    guard surfaceHeld || holdAutoPaused else { return }
     surfaceHeld = false
     holdAutoPaused = false
     surfaceEpoch &+= 1
@@ -1007,6 +1102,33 @@ private final class PipSession: NSObject {
     }
   }
 
+  /// A `flush()` leaves the display layer with no samples. If the replacement
+  /// frame is rejected, or the source is frozen and delivers nothing, the PiP
+  /// window would stay blank until something else repaints it. Re-enqueue the
+  /// last known frame so the surface never goes empty.
+  /// Must run on frameQueue.
+  private func repaintRetainedFrame(reason: String) {
+    guard !isRepaintingHeldFrame, let pixelBuffer = lastSurfacePixelBuffer else {
+      return
+    }
+    isRepaintingHeldFrame = true
+    defer { isRepaintingHeldFrame = false }
+    var stage = "flush-repaint"
+    guard
+      let sampleBuffer = makeSampleBuffer(pixelBuffer, stage: &stage, verbose: false),
+      enqueue(sampleBuffer, stage: &stage, verbose: false)
+    else {
+      PipTrace.log(
+        "pip-surface: repaint-held failed reason=\(reason) stage=\(stage)"
+      )
+      return
+    }
+    PipTrace.log(
+      "pip-surface: repaint-held reason=\(reason) size="
+        + "\(CVPixelBufferGetWidth(pixelBuffer))x\(CVPixelBufferGetHeight(pixelBuffer))"
+    )
+  }
+
   /// Fallback B: if a rebuild really is needed and takes too long, pause the
   /// PiP presentation instead of leaving a live window with no fresh pixels.
   /// The media keeps decoding so the new texture can still deliver its first
@@ -1042,12 +1164,16 @@ private final class PipSession: NSObject {
     }
     guard holdRetryCount < Self.maxHoldRetries else {
       // Terminal, bounded state: keep the last frame in the layer instead of
-      // invalidating the controller. Audio is untouched, and the user can
-      // resume manually if the source comes back.
+      // invalidating the controller. Keep holdAutoPaused so the first frame
+      // from the recovered source auto-resumes the presentation; only the
+      // hold ticker stops here.
       surfaceHeld = false
-      holdAutoPaused = false
       surfaceEpoch &+= 1
-      logSurface("hold-stalled", reason: "no-frame-after-\(holdRetryCount)-attempts")
+      logSurface(
+        "hold-stalled",
+        reason: "no-frame-after-\(holdRetryCount)-attempts "
+          + "autoPaused=\(holdAutoPaused ? "YES" : "NO")"
+      )
       return
     }
     let token = surfaceEpoch
@@ -1072,13 +1198,21 @@ private final class PipSession: NSObject {
   /// the main thread because it reads the layer/view geometry.
   private func logSurface(_ event: String, reason: String) {
     let layerSize = displayLayer.bounds.size
-    var ready = displayLayer.isReadyForMoreMediaData
+    var ready: Bool
+    var requiresFlush: Bool
     var rendererStatus = "n/a"
     if #available(iOS 17.0, *) {
-      ready = displayLayer.sampleBufferRenderer.isReadyForMoreMediaData
-      rendererStatus = "\(displayLayer.sampleBufferRenderer.status.rawValue)"
+      let renderer = displayLayer.sampleBufferRenderer
+      ready = renderer.isReadyForMoreMediaData
+      requiresFlush = renderer.requiresFlushToResumeDecoding
+      rendererStatus = "\(renderer.status.rawValue)"
+    } else {
+      ready = displayLayer.isReadyForMoreMediaData
+      requiresFlush = displayLayer.requiresFlushToResumeDecoding
     }
     let layerError = displayLayer.error.map { "\($0)" } ?? "nil"
+    let pending = pendingTextureId.map { String($0) } ?? "nil"
+    let sourceAlive = TextureTracker.texture(for: textureId) != nil ? "YES" : "NO"
     PipTrace.log(
       "pip-surface: event=\(event) texture=\(textureId) "
         + "layer=\(Int(layerSize.width))x\(Int(layerSize.height)) "
@@ -1086,18 +1220,25 @@ private final class PipSession: NSObject {
         + "attached=\(displayLayer.superlayer != nil ? "YES" : "NO") "
         + "inWindow=\(sourceView.superview != nil ? "YES" : "NO") "
         + "hasPixelBuffer=\(hasRetainedSurfaceFrame ? "YES" : "NO") "
+        + "retainedFrame=\(retainedSurfaceFrameWidth)x\(retainedSurfaceFrameHeight) "
         + "hasPixelBufferSemantics=last-enqueued "
+        + "sourceAlive=\(sourceAlive) pending=\(pending) "
         + "layerStatus=\(displayLayer.status.rawValue) rendererStatus=\(rendererStatus) "
+        + "requiresFlush=\(requiresFlush) "
         + "ready=\(ready) layerError=\(layerError) "
         + "ios=\(UIDevice.current.systemVersion) "
         + "pipActive=\(controller.isPictureInPictureActive ? "YES" : "NO") "
-        + "hold=\(surfaceHeld ? "YES" : "NO") reason=\(reason)"
+        + "hold=\(surfaceHeld ? "YES" : "NO") "
+        + "holdAutoPaused=\(holdAutoPaused ? "YES" : "NO") "
+        + "retargetsDuringPip=\(retargetDuringPipCount) "
+        + "retargetsDuringVisiblePip=\(retargetDuringVisiblePipCount) "
+        + "reason=\(reason)"
     )
   }
 
   func invalidate() {
     stopFrameHealthTimer(emitSnapshot: true)
-    logSurface("detach", reason: "invalidate")
+    logSurface("detach-begin", reason: "invalidate")
     cancelSurfaceHold(reason: "invalidate")
     pendingStart = false
     pipStartRequested = false
@@ -1116,9 +1257,13 @@ private final class PipSession: NSObject {
       sendEvent("onStateChanged", ["active": false])
     }
     hasRetainedSurfaceFrame = false
+    retainedSurfaceFrameWidth = 0
+    retainedSurfaceFrameHeight = 0
+    pendingTextureId = nil
     // The content source retains its playback delegate (`self`).
     controller.contentSource = nil
     sourceView.removeFromSuperview()
+    logSurface("detach-done", reason: "invalidate")
     PipTrace.log(
       "summary: isActive=\(isActive) textureCallbacks=\(textureCallbackCount) "
         + "frameInFlightDrops=\(frameInFlightDropCount) "
@@ -1199,6 +1344,7 @@ private final class PipSession: NSObject {
         + "hold=\(surfaceHeld ? "YES" : "NO") "
         + "pipActive=\(controller.isPictureInPictureActive ? "YES" : "NO")"
     )
+    logSurface("health", reason: "frame-health")
     healthWindowStart = now
     healthCallbackBaseline = textureCallbackCount
     healthCopyAttemptBaseline = copyAttemptCount
@@ -1458,6 +1604,8 @@ private final class PipSession: NSObject {
             + "src=\(CVPixelBufferGetWidth(source))x\(CVPixelBufferGetHeight(source))"
         )
       }
+      var enqueuedWidth = 0
+      var enqueuedHeight = 0
       if let pixelBuffer,
         let sampleBuffer = self.makeSampleBuffer(
           pixelBuffer,
@@ -1471,6 +1619,8 @@ private final class PipSession: NSObject {
           // Own pool buffer, safe to keep and replay while retargeting.
           self.lastSurfacePixelBuffer = pixelBuffer
           self.replayBlocked = true
+          enqueuedWidth = CVPixelBufferGetWidth(pixelBuffer)
+          enqueuedHeight = CVPixelBufferGetHeight(pixelBuffer)
           if let sourceHash {
             self.lastEnqueuedSourceHash = sourceHash
             self.hasLastEnqueuedSourceHash = true
@@ -1504,6 +1654,8 @@ private final class PipSession: NSObject {
           self.enqueuedFrameCount += 1
           self.shownFrameCount += 1
           self.hasRetainedSurfaceFrame = true
+          self.retainedSurfaceFrameWidth = enqueuedWidth
+          self.retainedSurfaceFrameHeight = enqueuedHeight
         }
         if direct {
           self.directFrameCount += 1
@@ -2111,6 +2263,9 @@ private final class PipSession: NSObject {
       displayLayer.flush()
     }
     resetSameFrameBaseline()
+    // The source is frozen, so no replacement sample is coming. Repaint the
+    // retained frame right away or the flushed layer would stay blank.
+    repaintRetainedFrame(reason: "flush-on-stale")
     DispatchQueue.main.async { [weak self] in
       self?.flushShownCount += 1
     }
@@ -2127,7 +2282,10 @@ private final class PipSession: NSObject {
     }
     flushShownCount += 1
     frameQueue.async { [weak self] in
-      self?.resetSameFrameBaseline()
+      guard let self else { return }
+      self.resetSameFrameBaseline()
+      // Keep the window painted while the seek round-trips back to Dart.
+      self.repaintRetainedFrame(reason: "flush-on-seek")
     }
     PipTrace.log("pip-seek-flush: asked")
   }
@@ -2269,6 +2427,7 @@ private final class PipSession: NSObject {
       ? CMTimeSubtract(before, pts).seconds * 1000 : Double.nan
     let began = CACurrentMediaTime()
     let enqueued: Bool
+    var didFlush = false
     if #available(iOS 17.0, *) {
       let renderer = displayLayer.sampleBufferRenderer
       if verbose {
@@ -2282,6 +2441,7 @@ private final class PipSession: NSObject {
       }
       if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
         renderer.flush()
+        didFlush = true
       }
       renderer.enqueue(sampleBuffer)
       enqueued = renderer.status != .failed
@@ -2306,6 +2466,7 @@ private final class PipSession: NSObject {
       }
       if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
         displayLayer.flush()
+        didFlush = true
       }
       displayLayer.enqueue(sampleBuffer)
       enqueued = displayLayer.status != .failed
@@ -2321,6 +2482,10 @@ private final class PipSession: NSObject {
     }
     if enqueued {
       stage = "done"
+    } else if didFlush {
+      // The flush dropped every queued sample and the replacement was
+      // rejected. Without a repaint the window would stay blank.
+      repaintRetainedFrame(reason: "enqueue-after-flush")
     }
     return enqueued
   }
@@ -2492,6 +2657,8 @@ extension PipSession: AVPictureInPictureControllerDelegate {
         + "throttlePct=\(throttlePct) "
         + "sameFrameShownDuringPip=\(sameFrameDuringPip) "
         + "flushShown=\(flushShownCount) stallShown=\(stallShownCount) "
+        + "retargetsDuringPip=\(retargetDuringPipCount) "
+        + "retargetsDuringVisiblePip=\(retargetDuringVisiblePipCount) "
         + "sourceViewInTree=\(sourceView.superview != nil)"
     )
     stopRequested = false
@@ -2508,10 +2675,9 @@ extension PipSession: AVPictureInPictureSampleBufferPlaybackDelegate {
     setPlaying playing: Bool
   ) {
     isPlaying = playing
-    if !playing {
-      // A user pause must not be undone by a hold auto-resume.
-      holdAutoPaused = false
-    }
+    // An explicit play/pause from the PiP controls overrides any automatic
+    // hold pause, so a later hold auto-resume must not undo it.
+    holdAutoPaused = false
     let rate = playing && !isBuffering ? speed : 0
     if playing {
       // 从暂停恢复时把时基重新锚到当前播放位置，不能只 SetRate：
