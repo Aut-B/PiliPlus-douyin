@@ -453,6 +453,9 @@ private final class PipSession: NSObject {
   /// The buffer cannot be retained here (mpv recycles it), so the newest
   /// texture frame is pulled again once the in-flight frame is done.
   private var pendingFrameRequested = false
+  /// Main thread only: 在途帧完成后要补的帧是否来自 force（起窗/seek/恢复）。
+  /// force 帧绕过去重，避免 seek 后首帧与上一帧同像素时被吞掉。
+  private var pendingForceRequest = false
   private var lastTextureCallbackTime: CFTimeInterval = 0
   private var callbackWindowStart: CFTimeInterval = 0
   private var callbackWindowCount = 0
@@ -472,6 +475,13 @@ private final class PipSession: NSObject {
   private var copyAttemptCount = 0
   private var copyNilCount = 0
   private var replayedFrameCount = 0
+  /// 同帧去重 / flush / 停帧保活计数（主线程）。
+  /// sameFrameShown 是「判定为同帧而没有再喂给显示层」的次数，不是重复显示。
+  private var sameFrameShownCount = 0
+  private var flushShownCount = 0
+  private var stallShownCount = 0
+  /// 进入 PiP 时的 sameFrameShown 基线，用于 DidStop 统计 PiP 期间增量。
+  private var sameFrameShownAtEnter = 0
   /// 画中画 seek 的代数。异步补帧任务只认最新一次 seek，避免连续点
   /// 快进/快退时旧任务在新位置之后又把旧帧拉回来。
   private var seekGeneration = 0
@@ -518,6 +528,18 @@ private final class PipSession: NSObject {
   private var hasOutputHash = false
   /// 上一次输出指纹判定；nil 表示还没判过，用于只在 true/false 翻转时补日志。
   private var lastOutputChanged: Bool?
+  /// 同帧去重（frameQueue）：上一张真正入队的 source 指纹与入队 PTS。
+  /// 像素相同 **且** PTS 仍在连续播放窗口内才算同一帧；seek/时基跳变后
+  /// 即使像素相同也必须重新入队，避免吞掉 seek 后的首帧。
+  private var lastEnqueuedSourceHash: UInt32 = 0
+  private var hasLastEnqueuedSourceHash = false
+  private var lastEnqueuedPts: CMTime = .invalid
+  /// 连续同帧跳过次数；达到 1/30/300 时各留一条日志。
+  private var sameFrameRun = 0
+  /// 会话内同帧跳过的总数（frameQueue），verdict 用它和主线程镜像交叉核对。
+  private var sameFrameDropTotal = 0
+  /// 超过这个 PTS 间隔即使像素相同也保活入队一次，避免静止画面完全不喂帧。
+  private static let sameFrameMaxPtsGap = 0.5
   private var verdictWritten = false
   /// 只在兜底渲染尺寸变化时写一次，避免每帧刷屏。
   private var lastFallbackLogSignature = ""
@@ -807,6 +829,7 @@ private final class PipSession: NSObject {
     updateAutoEnter()
     pendingTeardown = false
     pendingFrameRequested = false
+    pendingForceRequest = false
     // New source => new decoder/pixel format. Drop the cached format and
     // pools on the frame queue; makeSampleBuffer recreates them.
     frameQueue.async { [weak self] in
@@ -818,6 +841,7 @@ private final class PipSession: NSObject {
       self.directPoolSize = .zero
       self.directPoolFormat = 0
       self.replayBlocked = false
+      self.resetSameFrameBaseline()
     }
     PipTrace.log(
       "retarget: \(previous) -> \(newTextureId) reason=\(reason) "
@@ -979,6 +1003,7 @@ private final class PipSession: NSObject {
     )
     DispatchQueue.main.async { [weak self] in
       self?.replayedFrameCount += 1
+      self?.stallShownCount += 1
     }
   }
 
@@ -988,6 +1013,7 @@ private final class PipSession: NSObject {
   /// frame; the window resumes as soon as that frame lands.
   private func pauseForHoldTimeout(reason: String) {
     guard surfaceHeld else { return }
+    stallShownCount += 1
     holdRetryCount += 1
     let hasSource = TextureTracker.texture(for: textureId) != nil
     logSurface(
@@ -1076,6 +1102,7 @@ private final class PipSession: NSObject {
     pendingStart = false
     pipStartRequested = false
     pendingFrameRequested = false
+    pendingForceRequest = false
     backgroundOnStart = false
     pendingTeardown = false
     possibleObservation?.invalidate()
@@ -1100,6 +1127,8 @@ private final class PipSession: NSObject {
         + "direct=\(directFrameCount) render=\(renderFrameCount) "
         + "copyAttempts=\(copyAttemptCount) copyNil=\(copyNilCount) "
         + "replayed=\(replayedFrameCount) pacedSkip=\(pacedSkipCount) "
+        + "sameFrameShown=\(sameFrameShownCount) flushShown=\(flushShownCount) "
+        + "stallShown=\(stallShownCount) "
         + "idleMs=\(Int(Self.idleFrameInterval * 1000)) throttlePct=\(throttlePct)"
     )
     // 同步在 frameQueue 上取快照：tearDown() 随后会把 session 置空，
@@ -1165,6 +1194,8 @@ private final class PipSession: NSObject {
         + " callbacks=\(callbacks) copyAttempts=\(attempts) copyNil=\(nils) "
         + "freshEnqueued=\(fresh) replayed=\(replays) "
         + "droppedOld=\(droppedOldFrameCount) enqueuedTotal=\(enqueuedFrameCount) "
+        + "sameFrameShown=\(sameFrameShownCount) flushShown=\(flushShownCount) "
+        + "stallShown=\(stallShownCount) "
         + "hold=\(surfaceHeld ? "YES" : "NO") "
         + "pipActive=\(controller.isPictureInPictureActive ? "YES" : "NO")"
     )
@@ -1202,6 +1233,8 @@ private final class PipSession: NSObject {
         "stat-fps: callbacks=\(callbackWindowCount) windowMs=\(Int(windowMs)) "
           + "fps=\(String(format: "%.1f", fps)) "
           + "throttleDrops=\(throttleWindowCount) throttlePct=\(throttlePct) "
+          + "sameFrameShown=\(sameFrameShownCount) "
+          + "flushShown=\(flushShownCount) stallShown=\(stallShownCount) "
           + "idleMs=\(Int(Self.idleFrameInterval * 1000))"
       )
       callbackWindowStart = callbackTime
@@ -1241,6 +1274,7 @@ private final class PipSession: NSObject {
         droppedOldFrameCount += 1
       }
       pendingFrameRequested = true
+      pendingForceRequest = pendingForceRequest || force
       return
     }
     // 182: lite 模式主动限帧。放在 copyAttemptCount 之前，
@@ -1260,7 +1294,7 @@ private final class PipSession: NSObject {
     // 之前它就在主线程上同步跑，直接造成 main-stack 里的
     // semaphore_timedwait_trap / __psynch_cvwait 长阻塞。
     // 现在取帧搬进 frameQueue，主线程只跑状态机。
-    process(texture)
+    process(texture, force: force)
   }
 
   /// 只有「还没进 PiP 的预热阶段」才限速，且上限是 ~30fps。
@@ -1292,7 +1326,7 @@ private final class PipSession: NSObject {
   /// 181: 入参从「已取好的 CVPixelBuffer」改成「FlutterTexture」，
   /// 取帧（copyPixelBuffer，6S 上可达 117ms）移进 frameQueue 执行，
   /// 主线程只负责状态机与计数，不再被纹理取帧卡住。
-  private func process(_ texture: FlutterTexture) {
+  private func process(_ texture: FlutterTexture, force: Bool = false) {
     // 181: phase 标在后台队列内部设置/清除——取帧已搬到 frameQueue，
     // 若还留在主线程，函数一返回就写成 idle，main-stall 归因就失准了。
     frameInFlight = true
@@ -1345,7 +1379,43 @@ private final class PipSession: NSObject {
       // 逐帧三连日志每 60 帧采样一次；异常日志（copy-slow / 失败分支）不降频。
       let verbose = PipTrace.shouldLogFrame()
       let sourceFormat = CVPixelBufferGetPixelFormatType(source)
-      self.recordSourceFingerprint(source, active: active)
+      let sourceHash = self.pixelFingerprint(source)
+      let framePts = CMTimebaseGetTime(self.timebase)
+      // 同帧去重：像素指纹 + PTS 双判据。force 帧（起窗/seek/恢复/换源）
+      // 直接放行；普通帧在复制前就能判定重复，省掉整帧拷贝与入队。
+      if !force, let sourceHash,
+        let sameFrameDelta = self.sameFrameDelta(hash: sourceHash, pts: framePts)
+      {
+        self.sameFrameDropTotal += 1
+        self.sameFrameRun += 1
+        let run = self.sameFrameRun
+        if run == 1 || run == 30 || run == 300 {
+          PipTrace.log(
+            "same-frame: skipped run=\(run) hash=\(String(format: "%08X", sourceHash)) "
+              + "ptsDeltaMs=\(Int((sameFrameDelta * 1000).rounded())) "
+              + "active=\(active ? "YES" : "NO")"
+          )
+        }
+        DispatchQueue.main.async {
+          guard self.frameGeneration == generation else { return }
+          self.sameFrameShownCount += 1
+          self.frameInFlight = false
+          self.startPendingFrame()
+        }
+        return
+      }
+      self.sameFrameRun = 0
+      let contentChanged: Bool
+      if let sourceHash {
+        contentChanged =
+          !self.hasLastEnqueuedSourceHash || sourceHash != self.lastEnqueuedSourceHash
+      } else {
+        contentChanged = true
+      }
+      // 同帧去重跳过的帧不再喂给 stale 检测，否则 identicalRuns 会继续累加。
+      if contentChanged {
+        self.recordSourceFingerprint(hash: sourceHash, active: active)
+      }
       let pixelBuffer: CVPixelBuffer?
       // 179: 轻量模式(PiP 小窗)下绝不原尺寸直拷。
       // 旧实现 BGRA 走 copyDirect 原尺寸 memcpy 1920x1080x4≈8MB/帧，
@@ -1391,6 +1461,7 @@ private final class PipSession: NSObject {
       if let pixelBuffer,
         let sampleBuffer = self.makeSampleBuffer(
           pixelBuffer,
+          pts: framePts,
           stage: &stage,
           verbose: verbose
         )
@@ -1400,6 +1471,14 @@ private final class PipSession: NSObject {
           // Own pool buffer, safe to keep and replay while retargeting.
           self.lastSurfacePixelBuffer = pixelBuffer
           self.replayBlocked = true
+          if let sourceHash {
+            self.lastEnqueuedSourceHash = sourceHash
+            self.hasLastEnqueuedSourceHash = true
+            self.lastEnqueuedPts = framePts
+          } else {
+            // 指纹拿不到时不能拿旧基线继续比，否则下一帧可能被误判同帧。
+            self.hasLastEnqueuedSourceHash = false
+          }
         }
       }
       let layerStatus = self.displayLayer.status.rawValue
@@ -1448,6 +1527,8 @@ private final class PipSession: NSObject {
   private func startPendingFrame() {
     guard pendingFrameRequested else { return }
     pendingFrameRequested = false
+    let force = pendingForceRequest
+    pendingForceRequest = false
     // Pull the current texture buffer instead of holding on to the frame that
     // was pending: mpv reuses that buffer, so its contents may already be
     // overwritten by the time the previous frame finishes.
@@ -1456,7 +1537,7 @@ private final class PipSession: NSObject {
     }
     copyAttemptCount += 1
     // 181: 同上，取帧不再压主线程。
-    process(texture)
+    process(texture, force: force)
   }
 
   private func copy(
@@ -1943,11 +2024,36 @@ private final class PipSession: NSObject {
     return hash
   }
 
-  /// 对源 texture 的帧算指纹，统计连续相同帧长度。达到 5/20/60 时各写
+  /// 同帧判定的时间戳半边：像素指纹相同且 PTS 仍落在连续播放窗口内。
+  /// 返回 PTS 间隔（秒）；nil 表示不是同帧（像素不同 / 时间戳无效 /
+  /// 倒退或跳变超过窗口）。只在 frameQueue 上调用。
+  private func sameFrameDelta(hash: UInt32, pts: CMTime) -> Double? {
+    guard hasLastEnqueuedSourceHash, hash == lastEnqueuedSourceHash else {
+      return nil
+    }
+    guard pts.isValid, lastEnqueuedPts.isValid else { return nil }
+    let delta = CMTimeSubtract(pts, lastEnqueuedPts).seconds
+    guard delta.isFinite, delta >= 0, delta <= Self.sameFrameMaxPtsGap else {
+      return nil
+    }
+    return delta
+  }
+
+  /// seek/换源/flush 后必须清掉同帧基线，否则下一帧即使像素相同也会被吞。
+  /// Must run on frameQueue.
+  private func resetSameFrameBaseline() {
+    hasLastEnqueuedSourceHash = false
+    lastEnqueuedSourceHash = 0
+    lastEnqueuedPts = .invalid
+    sameFrameRun = 0
+  }
+
+  /// 只对「内容发生变化、真正要入队」的帧统计连续相同长度；被同帧去重
+  /// 跳过的帧不参与，否则 identicalRuns 会继续累加。达到 5/20/60 时各写
   /// 一条 stale-source；达到 5 且 PiP 活跃时先 flush 一次显示层，用来
   /// 区分「显示层缓存」与「源 texture 冻结」。
-  private func recordSourceFingerprint(_ source: CVPixelBuffer, active: Bool) {
-    guard let hash = pixelFingerprint(source) else {
+  private func recordSourceFingerprint(hash: UInt32?, active: Bool) {
+    guard let hash else {
       PipTrace.log("fingerprint: source lock failed")
       return
     }
@@ -2004,6 +2110,10 @@ private final class PipSession: NSObject {
     } else {
       displayLayer.flush()
     }
+    resetSameFrameBaseline()
+    DispatchQueue.main.async { [weak self] in
+      self?.flushShownCount += 1
+    }
     PipTrace.log("flush-on-stale: run=\(run)")
   }
 
@@ -2014,6 +2124,10 @@ private final class PipSession: NSObject {
       displayLayer.sampleBufferRenderer.flush()
     } else {
       displayLayer.flush()
+    }
+    flushShownCount += 1
+    frameQueue.async { [weak self] in
+      self?.resetSameFrameBaseline()
     }
     PipTrace.log("pip-seek-flush: asked")
   }
@@ -2051,8 +2165,9 @@ private final class PipSession: NSObject {
     }
   }
 
-  /// 会话结束时汇总：total 是参与比对的帧数，identicalRunsSum 是所有
-  /// 「与上一帧相同」的帧数，distinctApprox 是不同画面的近似数量。
+  /// 会话结束时汇总：total 是真正入队并参与比对的帧数，identicalRunsSum 是
+  /// 其中「与上一张入队帧相同」的帧数（去重生效后应接近 0），distinctApprox
+  /// 是不同画面的近似数量。sameFrameSkipped 是被同帧去重直接跳过的总数。
   private func writeVerdictIfNeeded() {
     guard !verdictWritten else { return }
     verdictWritten = true
@@ -2061,12 +2176,14 @@ private final class PipSession: NSObject {
     let distinct = max(0, total - runsSum)
     PipTrace.log(
       "verdict-frames: total=\(total) identicalRunsSum=\(runsSum) "
-        + "distinctApprox=\(distinct)"
+        + "distinctApprox=\(distinct) sameFrameSkipped=\(sameFrameDropTotal) "
+        + "sameFrameRun=\(sameFrameRun)"
     )
   }
 
   private func makeSampleBuffer(
     _ pixelBuffer: CVPixelBuffer,
+    pts: CMTime? = nil,
     stage: inout String,
     verbose: Bool
   ) -> CMSampleBuffer? {
@@ -2089,10 +2206,10 @@ private final class PipSession: NSObject {
     guard let formatDescription else { return nil }
 
     stage = "sample"
-    let pts = CMTimebaseGetTime(timebase)
+    let presentationTime = pts ?? CMTimebaseGetTime(timebase)
     var timing = CMSampleTimingInfo(
       duration: .invalid,
-      presentationTimeStamp: pts,
+      presentationTimeStamp: presentationTime,
       decodeTimeStamp: .invalid
     )
     var sampleBuffer: CMSampleBuffer?
@@ -2105,17 +2222,18 @@ private final class PipSession: NSObject {
     )
     guard let sampleBuffer else {
       PipTrace.log(
-        "makeSampleBuffer: sample buffer failed status=\(status) pts=\(pts.seconds)"
+        "makeSampleBuffer: sample buffer failed status=\(status) "
+          + "pts=\(presentationTime.seconds)"
       )
       return nil
     }
     let now = CMTimebaseGetTime(timebase)
     let deltaMs =
-      pts.isValid && now.isValid
-      ? CMTimeSubtract(now, pts).seconds * 1000 : Double.nan
+      presentationTime.isValid && now.isValid
+      ? CMTimeSubtract(now, presentationTime).seconds * 1000 : Double.nan
     if verbose {
       PipTrace.log(
-        "pts: value=\(pts.seconds) timebase=\(now.seconds) deltaMs=\(deltaMs)"
+        "pts: value=\(presentationTime.seconds) timebase=\(now.seconds) deltaMs=\(deltaMs)"
       )
     }
 
@@ -2252,6 +2370,7 @@ extension PipSession: AVPictureInPictureControllerDelegate {
     isActive = true
     pipStartRequested = false
     throttleDropsAtEnter = throttleDropCount
+    sameFrameShownAtEnter = sameFrameShownCount
     stopRequested = false
     restoring = false
     startFrameHealthTimer()
@@ -2277,6 +2396,7 @@ extension PipSession: AVPictureInPictureControllerDelegate {
     // WillStart 可能在自动进入时被整段跳过，这里再取一次基线，
     // 否则 DidStop 的 throttleDropsDuringPip 会把预热期的丢帧也算进来。
     throttleDropsAtEnter = throttleDropCount
+    sameFrameShownAtEnter = sameFrameShownCount
     PipTrace.log(
       "DID start: isActive=\(isActive) layerInTree=\(displayLayer.superlayer != nil) "
         + "hasFrame=\(hasFrame) idleMs=\(Int(Self.idleFrameInterval * 1000))"
@@ -2358,6 +2478,7 @@ extension PipSession: AVPictureInPictureControllerDelegate {
     _ pictureInPictureController: AVPictureInPictureController
   ) {
     let throttledDuringPip = throttleDropCount - throttleDropsAtEnter
+    let sameFrameDuringPip = sameFrameShownCount - sameFrameShownAtEnter
     isActive = false
     pipStartRequested = false
     stopFrameHealthTimer(emitSnapshot: true)
@@ -2369,6 +2490,8 @@ extension PipSession: AVPictureInPictureControllerDelegate {
         + "stopRequested=\(stopRequested) "
         + "throttleDropsDuringPip=\(throttledDuringPip) "
         + "throttlePct=\(throttlePct) "
+        + "sameFrameShownDuringPip=\(sameFrameDuringPip) "
+        + "flushShown=\(flushShownCount) stallShown=\(stallShownCount) "
         + "sourceViewInTree=\(sourceView.superview != nil)"
     )
     stopRequested = false
