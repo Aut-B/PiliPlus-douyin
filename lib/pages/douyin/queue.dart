@@ -623,7 +623,46 @@ Future<QueueMedia?> _resolveBili(String bvid, {int? cid}) async {
     if (response == null) return null;
     final dash = response.dash;
     final videos = dash?.video;
-    if (videos == null || videos.isEmpty) return null;
+    if (videos == null || videos.isEmpty) {
+      // DASH 拿不到时退老接口的分片流（durl），与原生
+      // `_buildNetworkSource` 的兜底一致：单条直接播，多条拼 edl 并带分段时长。
+      final durl = response.durl;
+      if (durl != null && durl.isNotEmpty) {
+        if (durl.length == 1) {
+          final only = VideoUtils.getCdnUrl(durl.single.playUrls);
+          if (only.isEmpty) return null;
+          DiagProbe.event('bili-resolve', <String, Object?>{
+            'qn': Pref.defaultVideoQa,
+            'path': 'durl-single',
+            'candidates': 1,
+          });
+          return QueueMedia(
+            url: only,
+            userAgent: _biliUserAgent,
+            referer: 'https://www.bilibili.com',
+          );
+        }
+        final sb = StringBuffer('edl://!no_chapters;');
+        for (final item in durl) {
+          final length = item.length;
+          if (length == null || length <= 0) return null;
+          final url = VideoUtils.getCdnUrl(item.playUrls);
+          if (url.isEmpty) return null;
+          sb.write('%${url.length}%$url,length=${length / 1000};');
+        }
+        DiagProbe.event('bili-resolve', <String, Object?>{
+          'qn': Pref.defaultVideoQa,
+          'path': 'durl-multi',
+          'candidates': durl.length,
+        });
+        return QueueMedia(
+          url: sb.toString(),
+          userAgent: _biliUserAgent,
+          referer: 'https://www.bilibili.com',
+        );
+      }
+      return null;
+    }
     // supportFormats 是「按画质列可用编码」的表，接口偶发不给。
     // 它为空不代表没有流：dash.video 里本来就有可用地址，旧实现直接取
     // 第一条的 baseUrl 也能播。所以这里只把它当「优选依据」，
