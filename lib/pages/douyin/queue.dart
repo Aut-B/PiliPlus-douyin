@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
+import 'package:PiliPlus/models/video/play/url.dart'
+    show AudioItem, VideoItem;
 import 'package:PiliPlus/pages/douyin/cache.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
@@ -9,6 +11,8 @@ import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/pages/douyin/tiktok_dart_resolver.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
+import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:PiliPlus/utils/video_utils.dart';
 
 /// 播放队列里的一条。
 ///
@@ -611,21 +615,77 @@ Future<QueueMedia?> _resolveBili(String bvid, {int? cid}) async {
     final play = await VideoHttp.videoUrl(
       bvid: bvid,
       cid: resolvedCid,
-      qn: 64,
+      qn: Pref.defaultVideoQa,
       tryLook: true,
       videoType: VideoType.ugc,
     );
-    final dash = play.dataOrNull?.dash;
+    final response = play.dataOrNull;
+    if (response == null) return null;
+    final dash = response.dash;
     final videos = dash?.video;
     if (videos == null || videos.isEmpty) return null;
-    final videoUrl = videos.first.baseUrl;
-    if (videoUrl == null || videoUrl.isEmpty) return null;
-    final audios = dash?.audio;
-    final audioUrl = audios != null && audios.isNotEmpty
-        ? audios.first.baseUrl
-        : null;
+    // supportFormats 是「按画质列可用编码」的表，接口偶发不给。
+    // 它为空不代表没有流：dash.video 里本来就有可用地址，旧实现直接取
+    // videos.first.baseUrl 也能播。所以这里只把它当「优选依据」，
+    // 缺失时退回按画质 id 挑，绝不能让整条 B 站视频被跳过。
+    final supportFormats = response.supportFormats;
+    final hasFormats = supportFormats != null && supportFormats.isNotEmpty;
 
-    final url = audioUrl == null || audioUrl.isEmpty
+    final VideoItem targetVideo;
+    if (hasFormats) {
+      final (_, _, _, VideoItem picked) = VideoUtils.findTargetVideo(
+        videos,
+        Pref.defaultVideoQa,
+        response.acceptQuality,
+        supportFormats,
+        Pref.preferCodecs,
+      );
+      targetVideo = picked;
+    } else {
+      targetVideo = videos.firstWhere(
+        (e) => e.id == Pref.defaultVideoQa,
+        orElse: () => videos.first,
+      );
+    }
+
+    final videoUrl = VideoUtils.getCdnUrl(targetVideo.playUrls);
+    if (videoUrl.isEmpty) return null;
+
+    // 音频是 DASH 的第二条流，没有它画面照样能播（只是没声音）。
+    // getCdnUrl 在 playUrls 为空时会抛 StateError，外层 catch 会因此
+    // 丢掉整条视频——所以先判空，取不到就降级成「无音频」。
+    final audios = dash?.audio;
+    var audioUrl = '';
+    if (audios != null && audios.isNotEmpty) {
+      try {
+        final AudioItem targetAudio = VideoUtils.findTargetAudio(
+          audios,
+          Pref.defaultAudioQa,
+        );
+        if (targetAudio.playUrls.isNotEmpty) {
+          audioUrl = VideoUtils.getCdnUrl(
+            targetAudio.playUrls,
+            isAudio: true,
+          );
+        }
+      } catch (_) {
+        audioUrl = '';
+      }
+    }
+
+    DiagProbe.event('bili-resolve', <String, Object?>{
+      'qn': Pref.defaultVideoQa,
+      'quality': targetVideo.id,
+      'usedFormats': hasFormats,
+      'videoHost': Uri.tryParse(videoUrl)?.host ?? '',
+      'audioHost': audioUrl.isEmpty
+          ? ''
+          : (Uri.tryParse(audioUrl)?.host ?? ''),
+      'hasAudio': audioUrl.isNotEmpty,
+      'candidates': videos.length,
+    });
+
+    final url = audioUrl.isEmpty
         ? videoUrl
         : 'edl://!no_chapters;%${videoUrl.length}%$videoUrl;'
               '!new_stream;!no_chapters;%${audioUrl.length}%$audioUrl';
