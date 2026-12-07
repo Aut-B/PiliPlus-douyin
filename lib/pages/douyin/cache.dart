@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
+import 'package:PiliPlus/pages/douyin/tiktok_dart_resolver.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 
@@ -24,7 +25,8 @@ class ShortVideoDownload {
 /// 共用 cookie，所以下得动；Dart 的 HttpClient 是独立 cookie 罐，一个都不带，
 /// 结果就是「缓存中 0% → 直链和缓存都失败了」。
 ///
-/// 所以这里必须显式带上网页的 cookie（见 ShortVideoWeb.cookieHeader）。
+/// 所以这里必须显式带上网页的 cookie：iOS 走 ShortVideoWeb.cookieHeader，
+/// 安卓走 TikTokDartResolver 从视频页抓到的 tt_chain_token。
 abstract final class ShortVideoMediaCache {
   static Directory? _dir;
 
@@ -299,8 +301,36 @@ abstract final class ShortVideoMediaCache {
       final target = await _fileFor(video);
       final errors = <String>[];
 
-      // 一、原生 URLSession。TikTok 的 CDN 认的是网页会话的 cookie，Dart 的
-      // HttpClient 带不上，所以这条路径才是「下得动」的那条（Kumone 同源）。
+      final isTiktok = video.platform == 'tiktok';
+      // 安卓没有 shortvideo_web 原生通道：TikTok 直接走 Dart 下载，
+      // 不再先等一次注定 MissingPluginException 的原生调用。
+      final dartOnly = isTiktok && Platform.isAndroid;
+      var effectiveCookie = cookie;
+      if (isTiktok && !dartOnly && video.videoId.isNotEmpty) {
+        effectiveCookie = await TikTokDartResolver.ensureCookie(
+          video.videoId,
+          existing: cookie,
+          allowFetch: false,
+        );
+      }
+      if (dartOnly) {
+        return _downloadTiktokDart(
+          video,
+          key: key,
+          target: target,
+          urls: urls,
+          userAgent: userAgent,
+          referer: referer,
+          cookie: cookie,
+          appUserAgent: appUserAgent,
+          sw: sw,
+          errors: errors,
+          onProgress: onProgress,
+        );
+      }
+
+      // 一、原生 URLSession（iOS）。TikTok 的 CDN 认网页会话 cookie，原生
+      // URLSession 与 WKWebView 共用 cookie 罐，所以这条路最稳（Kumone 同源）。
       final cookieDomain = video.platform == 'tiktok'
           ? 'tiktok.com'
           : 'douyin.com';
@@ -338,10 +368,16 @@ abstract final class ShortVideoMediaCache {
       if (ShortVideoWeb.lastDownloadError.isNotEmpty) {
         errors.add('native: ${ShortVideoWeb.lastDownloadError}');
       }
+      // Android 上原生通道缺失是常态，不要把它当致命错误再重试一遍原生；
+      // 直接落到下面的 Dart 下载。
+      final noNative = ShortVideoWeb.lastDownloadError.contains(
+        'MissingPluginException',
+      );
 
       // 二、收藏里存的是签名直链，过一阵必然 403。用 videoId 回视频页重新
       // 解析一条新地址再下一次。
-      if (video.videoId.isNotEmpty) {
+      final skipNativeRelink = isTiktok && noNative;
+      if (video.videoId.isNotEmpty && !skipNativeRelink) {
         final fresh = await ShortVideoWeb.resolvePlayUrl(
           platformId: video.platform,
           videoId: video.videoId,
@@ -401,7 +437,7 @@ abstract final class ShortVideoMediaCache {
           target,
           userAgent: dartUa,
           referer: referer,
-          cookie: cookie,
+          cookie: effectiveCookie,
           onProgress: onProgress,
         );
         if (error == null) {
@@ -437,6 +473,86 @@ abstract final class ShortVideoMediaCache {
       sw.stop();
       _inFlight.remove(key);
     }
+  }
+
+  /// 安卓 TikTok 的纯 Dart 下载：先解析一条新鲜直链，再带上页面 cookie。
+  static Future<ShortVideoDownload> _downloadTiktokDart(
+    ShortVideo video, {
+    required String key,
+    required File target,
+    required List<String> urls,
+    required String userAgent,
+    required String referer,
+    required String cookie,
+    required String appUserAgent,
+    required Stopwatch sw,
+    required List<String> errors,
+    void Function(double progress)? onProgress,
+  }) async {
+    // 缓存要的是「此刻还能下的地址」，直接强制抓一次视频页，别复用播放
+    // 侧那 20 分钟缓存里可能已经过期的签名直链。
+    final page = video.videoId.isEmpty
+        ? null
+        : await TikTokDartResolver.resolve(video.videoId, force: true);
+    // 页面已经抓过一次，这里只合并缓存里的 cookie，不再发请求。
+    final effectiveCookie = video.videoId.isEmpty
+        ? cookie
+        : await TikTokDartResolver.ensureCookie(
+            video.videoId,
+            existing: cookie,
+            allowFetch: false,
+          );
+    final fresh = page?.resolved;
+    final candidates = <String>[
+      if (fresh != null && fresh.url.isNotEmpty) fresh.url,
+      ...urls,
+    ];
+    final seen = <String>{};
+    var lastUa = '';
+    for (final url in candidates) {
+      if (url.isEmpty || !seen.add(url)) continue;
+      final dartUa = _uaFor(
+        url,
+        userAgent,
+        appUserAgent,
+        platform: video.platform,
+      );
+      lastUa = dartUa;
+      final error = await _fetch(
+        url,
+        target,
+        userAgent: dartUa,
+        referer: referer,
+        cookie: effectiveCookie,
+        onProgress: onProgress,
+      );
+      if (error == null) {
+        final settled = await _settle(video);
+        _diagCacheDone(
+          key: key,
+          platform: video.platform,
+          ok: settled.path != null,
+          via: 'dart',
+          ua: dartUa,
+          sw: sw,
+          error: settled.error,
+          bytes: await _sizeOf(settled.path),
+        );
+        return settled;
+      }
+      errors.add('${_hostOf(url)}: $error');
+    }
+    final message = errors.isEmpty ? '没有可用的地址' : errors.join(' / ');
+    _diagCacheDone(
+      key: key,
+      platform: video.platform,
+      ok: false,
+      via: 'dart',
+      ua: lastUa,
+      sw: sw,
+      error: message,
+    );
+    return ShortVideoDownload(error: message);
   }
 
   /// 下载成功后先等一次容量淘汰落定，再以磁盘为准返回结果。

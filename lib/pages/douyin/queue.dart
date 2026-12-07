@@ -7,6 +7,7 @@ import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
+import 'package:PiliPlus/pages/douyin/tiktok_dart_resolver.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
 
 /// 播放队列里的一条。
@@ -235,6 +236,16 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   }
   final platform =
       ShortVideoPlatform.fromId(video.platform) ?? ShortVideoPlatform.douyin;
+  // 安卓上 `ShortVideoWeb.cookieHeader` 走原生通道会抛 MissingPluginException，
+  // 调用方拿到空串；而 TikTok 的 CDN 只认页面下发的 `tt_chain_token`。
+  // 这里用纯 Dart 解析器缓存把 cookie 补齐（iOS 原生 cookie 正常时不做额外请求）。
+  if (platform == ShortVideoPlatform.tiktok && video.videoId.isNotEmpty) {
+    cookie = await TikTokDartResolver.ensureCookie(
+      video.videoId,
+      existing: cookie,
+      allowFetch: Platform.isAndroid,
+    );
+  }
   // 「这条直链还能不能直接用」不能再靠 `updatedAt` 猜。
   //
   // `updatedAt` 是「这条记录最后一次被写入的时间」：15PM 解析完同步到 6S 时，

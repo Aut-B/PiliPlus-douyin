@@ -6,6 +6,7 @@ import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
+import 'package:PiliPlus/pages/douyin/tiktok_dart_resolver.dart';
 import 'package:PiliPlus/pages/douyin/web_page.dart';
 import 'package:flutter/services.dart';
 
@@ -262,6 +263,12 @@ abstract final class ShortVideoWeb {
     final key = '${video.platform}:${video.id}';
     _playUrlCache.remove(key);
     _playUrlAt.remove(key);
+    // 纯 Dart 解析器也有自己的 20 分钟缓存；不清掉的话，播放失败后的
+    // 「重新解析」会原样拿回同一个坏地址。只清 TikTok，抖音不碰。
+    if (video.platform == ShortVideoPlatform.tiktok.id &&
+        video.videoId.isNotEmpty) {
+      TikTokDartResolver.clear(video.videoId);
+    }
   }
 
   /// 重新解析出来的直链，20 分钟内复用。
@@ -418,12 +425,20 @@ abstract final class ShortVideoWeb {
         lastPlayUrlError = failure;
         // Android 没有 shortvideo_web 原生通道（见 _channel），invokeMethod 会
         // 抛 MissingPluginException，落到下面的 catch。但即使用别的方式走到这里，
-        // 也先试一次纯 Dart 兜底，别直接判死。
+        // 也先试一次纯 Dart 解析，别直接判死。
+        if (platform == ShortVideoPlatform.tiktok && videoId.isNotEmpty) {
+          final dart = await _resolveTiktokViaDart(
+            videoId: videoId,
+            cacheKey: cacheKey,
+            force: force,
+          );
+          if (dart != null) return dart;
+        }
         return _resolvePlayUrlFallback(
           platformId: platformId,
           videoId: videoId,
           cacheKey: cacheKey,
-          nativeReason: failure,
+          nativeReason: lastPlayUrlError,
         );
       }
       _playUrlCache[cacheKey] = resolved;
@@ -431,14 +446,24 @@ abstract final class ShortVideoWeb {
       return resolved;
     } on MissingPluginException {
       // Android 侧没有实现 piliplus/shortvideo_web，开离屏网页解析这条路不存在。
-      // 以前这里直接返回 null，用户在 APK 上就是「点了没反应 / 播不了」。
-      // 现在退回纯 Dart：用 videoId 拼长期播放接口，能通就直接播（流式、不落盘）。
+      // 先走纯 Dart 页面解析（页面 cookie + camelCase playAddr）；只有它也失败，
+      // 才落到长期播放接口兜底。
       lastPlayUrlError = 'no-native-channel';
+      if (platform == ShortVideoPlatform.tiktok && videoId.isNotEmpty) {
+        final dart = await _resolveTiktokViaDart(
+          videoId: videoId,
+          cacheKey: cacheKey,
+          force: force,
+        );
+        if (dart != null) return dart;
+      }
       return _resolvePlayUrlFallback(
         platformId: platformId,
         videoId: videoId,
         cacheKey: cacheKey,
-        nativeReason: '',
+        nativeReason: platform == ShortVideoPlatform.tiktok
+            ? lastPlayUrlError
+            : '',
       );
     } catch (_) {
       lastPlayUrlError = 'network';
@@ -446,11 +471,37 @@ abstract final class ShortVideoWeb {
     }
   }
 
+  /// 纯 Dart 解析 TikTok 视频页：页面 cookie + camelCase playAddr。
+  ///
+  /// 只作为原生通道不可用（MissingPluginException）或原生返回空时的兜底；
+  /// iOS 原生成功时不会走到这里。
+  static Future<ShortVideoResolved?> _resolveTiktokViaDart({
+    required String videoId,
+    required String cacheKey,
+    required bool force,
+  }) async {
+    final page = await TikTokDartResolver.resolve(
+      videoId,
+      force: force,
+    );
+    final resolved = page.resolved;
+    if (resolved == null || resolved.url.isEmpty) {
+      lastPlayUrlError = page.reason.isEmpty ? 'notfound' : page.reason;
+      return null;
+    }
+    _playUrlCache[cacheKey] = resolved;
+    _playUrlAt[cacheKey] = DateTime.now();
+    return resolved;
+  }
+
   /// 纯 Dart 兜底：不开网页，直接用 videoId 拼长期播放接口。
   ///
   /// 这条路不依赖 WKWebView/WebView，所以 Android 也能用。TikTok 的
   /// `aweme/v1/play/` 只认 App UA（见 tiktokAppUserAgent），抖音认网页 UA。
   /// 能连通就直接交给播放器流式播放，不落盘。
+  ///
+  /// 注意：TikTok 的 `aweme/v1/play/` 四个域名实测全返回 HTTP 400，只是
+  /// 最后兜底，排在 [TikTokDartResolver] 之后，不要再往里加域名或重试。
   static Future<ShortVideoResolved?> _resolvePlayUrlFallback({
     required String platformId,
     required String videoId,
