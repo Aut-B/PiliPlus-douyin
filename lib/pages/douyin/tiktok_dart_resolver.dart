@@ -1,0 +1,478 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:PiliPlus/pages/douyin/diag_probe.dart';
+import 'package:PiliPlus/pages/douyin/models.dart';
+
+/// TikTok 视频页的一次纯 Dart 解析结果。
+///
+/// 安卓没有 `piliplus/shortvideo_web` 原生通道，拿不到 WKWebView 的 cookie，
+/// 也开不了离屏网页。这里直接用 `HttpClient` 取移动版视频页：页面本身会下发
+/// `tt_chain_token`，而 CDN 只认这个 cookie（实测只带它就能 206）。
+class TikTokPageResult {
+  const TikTokPageResult({
+    this.resolved,
+    this.cookies = const <String, String>{},
+    this.pageBytes = 0,
+    this.pageMs = 0,
+    this.reason = '',
+  });
+
+  /// 解析成功时的直链与元数据；失败为 null。
+  final ShortVideoResolved? resolved;
+
+  /// 页面 `Set-Cookie` 解析出来的 cookie（按名字去重）。
+  final Map<String, String> cookies;
+  final int pageBytes;
+  final int pageMs;
+
+  /// `network` / `blocked` / `notfound` / `ok`。
+  final String reason;
+
+  bool get ok => resolved != null;
+
+  String get cookieHeader => cookies.entries
+      .map((entry) => '${entry.key}=${entry.value}')
+      .join('; ');
+}
+
+class _CachedPage {
+  const _CachedPage({required this.page, required this.at});
+
+  final TikTokPageResult page;
+  final DateTime at;
+}
+
+class _CachedCookies {
+  const _CachedCookies({required this.cookies, required this.at});
+
+  final Map<String, String> cookies;
+  final DateTime at;
+}
+
+/// 跨平台的 TikTok 页面解析器（纯 Dart，不碰原生通道）。
+///
+/// 结果与 cookie 按 videoId 缓存 20 分钟，和 `ShortVideoWeb._playUrlAt` 的
+/// 直链 TTL 保持一致。失败结果不缓存，避免一次网络抖动把条目钉死 20 分钟。
+abstract final class TikTokDartResolver {
+  static const Duration _ttl = Duration(minutes: 20);
+  static final Map<String, _CachedPage> _cache = {};
+  static final Map<String, _CachedCookies> _cookieCache = {};
+  static final Map<String, Future<TikTokPageResult>> _inflight = {};
+
+  /// 取缓存结果；过期或没有则返回 null。
+  static TikTokPageResult? cached(String videoId) {
+    if (videoId.isEmpty) return null;
+    final entry = _cache[videoId];
+    if (entry == null) return null;
+    if (DateTime.now().difference(entry.at) >= _ttl) {
+      _cache.remove(videoId);
+      return null;
+    }
+    return entry.page;
+  }
+
+  /// 页面下发过 cookie 但没解析出直链时，cookie 仍可能救活手里那条直链。
+  static Map<String, String>? cachedCookies(String videoId) {
+    if (videoId.isEmpty) return null;
+    final entry = _cookieCache[videoId];
+    if (entry == null) return null;
+    if (DateTime.now().difference(entry.at) >= _ttl) {
+      _cookieCache.remove(videoId);
+      return null;
+    }
+    return entry.cookies;
+  }
+
+  /// 解析一条 TikTok 视频页。同一 videoId 的并发请求会复用同一次抓取。
+  static Future<TikTokPageResult> resolve(
+    String videoId, {
+    bool force = false,
+  }) {
+    if (videoId.isEmpty) {
+      return Future<TikTokPageResult>.value(
+        const TikTokPageResult(reason: 'notfound'),
+      );
+    }
+    if (!force) {
+      final hit = cached(videoId);
+      if (hit != null) return Future<TikTokPageResult>.value(hit);
+      final running = _inflight[videoId];
+      if (running != null) return running;
+    }
+    final task = _fetch(videoId);
+    _inflight[videoId] = task;
+    return task.whenComplete(() {
+      if (identical(_inflight[videoId], task)) {
+        _inflight.remove(videoId);
+      }
+    });
+  }
+
+  /// 把解析器缓存里的 cookie 合并进 [existing]。
+  ///
+  /// 安卓上 `ShortVideoWeb.cookieHeader` 走原生通道会抛 MissingPluginException，
+  /// 调用方拿到空串；这里回退到页面下发的 cookie，至少保证 `tt_chain_token`
+  /// 能带给 CDN。iOS 原生 cookie 正常时 `allowFetch` 传 false，不做额外请求。
+  static Future<String> ensureCookie(
+    String videoId, {
+    String existing = '',
+    bool allowFetch = true,
+  }) async {
+    if (videoId.isEmpty) return existing;
+    // 原生 cookie 已经带了 CDN 唯一认的 tt_chain_token，不需要再抓页面。
+    if (_hasCookie(existing, 'tt_chain_token')) return existing;
+    var cookies = cachedCookies(videoId);
+    if (cookies == null && allowFetch) {
+      final page = await resolve(videoId);
+      if (page.cookies.isNotEmpty) cookies = page.cookies;
+    }
+    if (cookies == null || cookies.isEmpty) return existing;
+    final fresh = cookies.entries
+        .map((entry) => '${entry.key}=${entry.value}')
+        .join('; ');
+    return _mergeCookie(existing, fresh);
+  }
+
+  /// 只清某一条，或传空清全部。
+  static void clear([String? videoId]) {
+    if (videoId == null || videoId.isEmpty) {
+      _cache.clear();
+      _cookieCache.clear();
+      _inflight.clear();
+      return;
+    }
+    _cache.remove(videoId);
+    _cookieCache.remove(videoId);
+  }
+
+  static Future<TikTokPageResult> _fetch(String videoId) async {
+    final platform = ShortVideoPlatform.tiktok;
+    // 页面必须用移动 Safari UA 取：桌面 UA 拿到的是另一套（常常没有
+    // playAddr），移动页才会下发 tt_chain_token 和 camelCase 直链。
+    final ua = platform.mobileUserAgent;
+    final sw = Stopwatch()..start();
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
+    var pageBytes = 0;
+    var status = -1;
+    try {
+      final uri = Uri.parse('https://www.tiktok.com/@i/video/$videoId');
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 8));
+      request.headers.set(HttpHeaders.userAgentHeader, ua);
+      request.headers.set(HttpHeaders.refererHeader, platform.referer);
+      request.headers.set(
+        HttpHeaders.acceptLanguageHeader,
+        'en-US,en;q=0.9',
+      );
+      request.headers.set(
+        HttpHeaders.acceptHeader,
+        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      );
+      final response = await request.close().timeout(
+        const Duration(seconds: 12),
+      );
+      status = response.statusCode;
+      final cookies = _collectCookies(response);
+      final bytes = await response
+          .fold<List<int>>(<int>[], (buffer, chunk) {
+            buffer.addAll(chunk);
+            return buffer;
+          })
+          .timeout(const Duration(seconds: 12));
+      pageBytes = bytes.length;
+      final text = utf8.decode(bytes, allowMalformed: true);
+      final ms = sw.elapsedMilliseconds;
+      String reason;
+      ShortVideoResolved? resolved;
+      if (status == 403 || status == 429) {
+        reason = 'blocked';
+      } else if (status == 404 || status == 410) {
+        reason = 'notfound';
+      } else if (status != 200) {
+        reason = 'network';
+      } else {
+        final playAddr = _pickPlayAddr(text);
+        if (playAddr != null) {
+          resolved = ShortVideoResolved(
+            url: playAddr,
+            title: _pickString(text, 'desc') ?? '',
+            author: _pickString(text, 'nickname') ?? '',
+            cover: ShortVideo.thumbnailCover(
+              _pickString(text, 'cover') ?? '',
+            ),
+            durationMs: _pickDurationMs(text),
+            expiresAt: _expiresAt(playAddr),
+          );
+          reason = 'ok';
+        } else if (_looksBlocked(text)) {
+          reason = 'blocked';
+        } else {
+          reason = 'notfound';
+        }
+      }
+      final page = TikTokPageResult(
+        resolved: resolved,
+        cookies: cookies,
+        pageBytes: pageBytes,
+        pageMs: ms,
+        reason: reason,
+      );
+      if (resolved != null) {
+        _cache[videoId] = _CachedPage(page: page, at: DateTime.now());
+      }
+      if (status == 200 && cookies.isNotEmpty) {
+        _cookieCache[videoId] = _CachedCookies(
+          cookies: cookies,
+          at: DateTime.now(),
+        );
+      }
+      final names = cookies.keys.toList()..sort();
+      DiagProbe.event('dart-resolve', <String, Object?>{
+        'videoId': videoId,
+        'pageBytes': pageBytes,
+        'pageMs': ms,
+        'cookieNames': names,
+        'pick': resolved == null ? '' : 'camel',
+        'playAddrHost': resolved == null
+            ? ''
+            : (Uri.tryParse(resolved.url)?.host ?? ''),
+        'reason': reason,
+        'status': status,
+      });
+      return page;
+    } on TimeoutException {
+      return _failed(videoId, 'network', sw, pageBytes, status);
+    } on SocketException {
+      return _failed(videoId, 'network', sw, pageBytes, status);
+    } catch (_) {
+      return _failed(videoId, 'network', sw, pageBytes, status);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static TikTokPageResult _failed(
+    String videoId,
+    String reason,
+    Stopwatch sw,
+    int pageBytes,
+    int status,
+  ) {
+    final page = TikTokPageResult(
+      pageBytes: pageBytes,
+      pageMs: sw.elapsedMilliseconds,
+      reason: reason,
+    );
+    DiagProbe.event('dart-resolve', <String, Object?>{
+      'videoId': videoId,
+      'pageBytes': pageBytes,
+      'pageMs': page.pageMs,
+      'cookieNames': const <String>[],
+      'pick': '',
+      'playAddrHost': '',
+      'reason': reason,
+      'status': status,
+    });
+    return page;
+  }
+
+  /// 先从原始 `Set-Cookie` 头逐条收，再用 `response.cookies` 覆盖。
+  ///
+  /// `response.cookies` 遇到畸形 Set-Cookie 会整段抛异常；只靠它可能把
+  /// `tt_chain_token` 一起丢掉。原始头先兜底，解析结果再覆盖掉引号等差异。
+  static Map<String, String> _collectCookies(HttpClientResponse response) {
+    final cookies = <String, String>{};
+    for (final raw
+        in response.headers[HttpHeaders.setCookieHeader] ?? const <String>[]) {
+      final first = raw.split(';').first;
+      final eq = first.indexOf('=');
+      if (eq <= 0) continue;
+      final name = first.substring(0, eq).trim();
+      if (name.isEmpty) continue;
+      cookies[name] = first.substring(eq + 1).trim();
+    }
+    try {
+      for (final cookie in response.cookies) {
+        if (cookie.name.isEmpty) continue;
+        cookies[cookie.name] = cookie.value;
+      }
+    } catch (_) {}
+    return cookies;
+  }
+
+  /// 从页面里取 `playAddr`（camelCase），反转义后要求是 http + `/video/tos/`。
+  static String? _pickPlayAddr(String text) {
+    for (final key in const <String>['playAddr', 'downloadAddr']) {
+      for (final raw in _rawJsonStrings(text, key)) {
+        final url = _jsonUnescape(raw).trim();
+        if (_isPlayable(url)) return url;
+      }
+    }
+    return null;
+  }
+
+  static bool _isPlayable(String url) {
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return false;
+    }
+    return url.contains('/video/tos/');
+  }
+
+  static String? _pickString(String text, String key) {
+    for (final raw in _rawJsonStrings(text, key)) {
+      final value = _jsonUnescape(raw).trim();
+      if (value.isNotEmpty) return value;
+    }
+    return null;
+  }
+
+  /// 页面可能是原始 JSON，也可能把整段 JSON 塞进字符串（键和引号多一层 `\`）。
+  static Iterable<String> _rawJsonStrings(String text, String key) sync* {
+    final escaped = RegExp.escape(key);
+    final raw = RegExp(
+      '"' + escaped + r'"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    );
+    for (final match in raw.allMatches(text)) {
+      final value = match.group(1);
+      if (value != null) yield value;
+    }
+    final nested = RegExp(
+      r'\\"' + escaped + r'\\"\s*:\s*\\"((?:[^"\\]|\\\\.)*)\\"',
+    );
+    for (final match in nested.allMatches(text)) {
+      final value = match.group(1);
+      if (value != null) yield value;
+    }
+  }
+
+  /// JSON 字符串反转义：`\u002F` → `/`、`\/` → `/`、`\u0026` → `&`。
+  ///
+  /// 页面有双重转义时一次解不干净，循环到不再变化为止（最多 3 轮）。
+  static String _jsonUnescape(String raw) {
+    var value = raw;
+    for (var pass = 0; pass < 3; pass++) {
+      final next = _unescapeOnce(value);
+      if (next == value) break;
+      value = next;
+    }
+    return value;
+  }
+
+  static String _unescapeOnce(String source) {
+    final buffer = StringBuffer();
+    for (var i = 0; i < source.length; i++) {
+      final ch = source[i];
+      if (ch != '\\' || i + 1 >= source.length) {
+        buffer.write(ch);
+        continue;
+      }
+      final next = source[i + 1];
+      if (next == 'u' && i + 5 < source.length) {
+        final code = int.tryParse(source.substring(i + 2, i + 6), radix: 16);
+        if (code != null) {
+          buffer.writeCharCode(code);
+          i += 5;
+          continue;
+        }
+      }
+      switch (next) {
+        case '/':
+        case '"':
+        case '\\':
+          buffer.write(next);
+          i++;
+        case 'n':
+          buffer.write('\n');
+          i++;
+        case 'r':
+          buffer.write('\r');
+          i++;
+        case 't':
+          buffer.write('\t');
+          i++;
+        case 'b':
+          buffer.write('\b');
+          i++;
+        case 'f':
+          buffer.write('\f');
+          i++;
+        default:
+          buffer.write(ch);
+      }
+    }
+    return buffer.toString();
+  }
+
+  static int _pickDurationMs(String text) {
+    final match = RegExp(r'"duration"\s*:\s*(\d+)').firstMatch(text);
+    if (match == null) return 0;
+    final seconds = int.tryParse(match.group(1) ?? '');
+    if (seconds == null || seconds <= 0) return 0;
+    return seconds * 1000;
+  }
+
+  /// 直链过期时间（毫秒时间戳），取不到返回 0。
+  static int _expiresAt(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return 0;
+    for (final key in const <String>[
+      'expire',
+      'x-expires',
+      'Expires',
+      'expires',
+      'x-expire',
+    ]) {
+      final raw = uri.queryParameters[key];
+      if (raw == null || raw.isEmpty) continue;
+      final value = int.tryParse(raw);
+      if (value == null || value <= 0) continue;
+      return value > 100000000000 ? value : value * 1000;
+    }
+    return 0;
+  }
+
+  static bool _looksBlocked(String text) {
+    final lower = text.toLowerCase();
+    for (final marker in const <String>[
+      'captcha',
+      'verify',
+      'access denied',
+      'too many requests',
+      'unusual traffic',
+    ]) {
+      if (lower.contains(marker)) return true;
+    }
+    return false;
+  }
+
+  static String _mergeCookie(String existing, String fresh) {
+    final merged = <String, String>{};
+    void absorb(String header) {
+      for (final part in header.split(';')) {
+        final item = part.trim();
+        if (item.isEmpty) continue;
+        final eq = item.indexOf('=');
+        if (eq <= 0) continue;
+        merged[item.substring(0, eq)] = item.substring(eq + 1);
+      }
+    }
+
+    // 已有 cookie 优先（原生会话更权威），页面 cookie 只补缺失的名字。
+    absorb(fresh);
+    absorb(existing);
+    return merged.entries
+        .map((entry) => '${entry.key}=${entry.value}')
+        .join('; ');
+  }
+
+  static bool _hasCookie(String header, String name) {
+    for (final part in header.split(';')) {
+      if (part.trim().startsWith('$name=')) return true;
+    }
+    return false;
+  }
+}

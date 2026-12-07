@@ -1,0 +1,881 @@
+import 'dart:convert';
+
+/// 抖音 / TikTok 共用的平台描述。
+///
+/// 两个站的网页版结构几乎一样：React 前端 + 需要签名的 JSON 接口。抓取、
+/// 解析、播放共用一套代码，只在这里区分 URL、UA 和字段名。
+enum ShortVideoPlatform {
+  douyin(
+    id: 'douyin',
+    title: '抖音收藏',
+    album: '抖音',
+    homeUrl: 'https://www.douyin.com/',
+    favoritesUrl: 'https://www.douyin.com/user/self?showTab=favorite_collection',
+    referer: 'https://www.douyin.com/',
+    userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+        'Version/17.4 Safari/605.1.15',
+    mobileUserAgent:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) '
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+        'Version/15.0 Mobile/15E148 Safari/604.1',
+    loginUrl: 'https://sso.douyin.com/',
+    cookieDomainNeedle: 'douyin.com',
+    tabTitles: ['收藏', '收藏夹'],
+    markers: ['aweme_list', 'aweme_detail'],
+  ),
+  tiktok(
+    id: 'tiktok',
+    title: 'TikTok 收藏',
+    album: 'TikTok',
+    homeUrl: 'https://www.tiktok.com/',
+    favoritesUrl: 'https://www.tiktok.com/@me',
+    referer: 'https://www.tiktok.com/',
+    userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+        'Version/17.4 Safari/605.1.15',
+    mobileUserAgent:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) '
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+        'Version/15.0 Mobile/15E148 Safari/604.1',
+    loginUrl: 'https://www.tiktok.com/login',
+    cookieDomainNeedle: 'tiktok.com',
+    tabTitles: ['收藏', 'Favorites', 'Favorite'],
+    markers: ['itemList', 'itemStruct', 'item_list'],
+  );
+
+  const ShortVideoPlatform({
+    required this.id,
+    required this.title,
+    required this.album,
+    required this.homeUrl,
+    required this.favoritesUrl,
+    required this.referer,
+    required this.userAgent,
+    required this.mobileUserAgent,
+    required this.loginUrl,
+    required this.cookieDomainNeedle,
+    required this.tabTitles,
+    required this.markers,
+  });
+
+  final String id;
+  final String title;
+  final String album;
+  final String homeUrl;
+
+  /// 收藏页。登录在首页做，抓取在收藏页做——`/user/self` 未登录时是半残页，
+  /// 直接当首页会连登录按钮都点不动。
+  final String favoritesUrl;
+  final String referer;
+  final String userAgent;
+  final String mobileUserAgent;
+
+  /// 站点自己的登录页（抖音是 sso.douyin.com）。
+  final String loginUrl;
+  final String cookieDomainNeedle;
+  final List<String> tabTitles;
+
+  /// 响应体里出现这些键才值得回传。
+  final List<String> markers;
+
+  String get siteUrl => album == '抖音'
+      ? 'https://www.douyin.com/'
+      : 'https://www.tiktok.com/';
+
+  /// 确定能渲染出登录表单的地址。
+  ///
+  /// 抖音的 `sso.douyin.com` 只是落地页，卸载重装后 data store 是空的，
+  /// 6S 上经常是一张白纸；passport 授权地址不依赖首页前端，加载完就有
+  /// 二维码/手机号表单。原生侧也用同一个地址，两边保持一致。
+  String get loginFallbackUrl => id == 'douyin'
+      ? 'https://sso.douyin.com/passport/web/login/?aid=6383'
+            '&account_sdk_source=web&sdk_version=2.2.4'
+            '&redirect_uri=https%3A%2F%2Fwww.douyin.com%2F'
+      : 'https://www.tiktok.com/login';
+
+  String shareUrl(String videoId) => id == 'douyin'
+      ? 'https://www.douyin.com/video/$videoId'
+      : 'https://www.tiktok.com/@i/video/$videoId';
+
+  static ShortVideoPlatform? fromId(String? value) {
+    for (final platform in values) {
+      if (platform.id == value) return platform;
+    }
+    return null;
+  }
+}
+
+/// 从抖音 / TikTok App 复制出来的一段分享文本里解析出的视频链接。
+///
+/// 完整链接直接带 videoId；`v.douyin.com` / `vm.tiktok.com` 这类短链本身
+/// 不含 id，先让 [ShortVideoWeb.expandShortLink] 跟一次 HTTP 重定向，再回来
+/// 重新解析。这样既不需要登录收藏夹，也不用在原生侧另开一个接口。
+class ShortVideoShareLink {
+  const ShortVideoShareLink({
+    required this.platform,
+    this.videoId = '',
+    this.shortUrl,
+  });
+
+  final ShortVideoPlatform platform;
+  final String videoId;
+
+  /// 短链地址；只有 [videoId] 为空、需要展开时才不为 null。
+  final String? shortUrl;
+
+  bool get hasVideoId => videoId.isNotEmpty;
+
+  /// 与本地收藏一致的唯一键。
+  String get key => '${platform.id}:$videoId';
+
+  /// 解析分享文本里的第一条可识别链接，找不到返回 null。
+  static ShortVideoShareLink? parse(String input) {
+    final text = input.trim();
+    if (text.isEmpty) return null;
+    for (final match in _urlPattern.allMatches(text)) {
+      final link = _parseUrl(_trimUrl(match.group(0)!));
+      if (link != null) return link;
+    }
+    return null;
+  }
+
+  static ShortVideoShareLink? _parseUrl(String raw) {
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !uri.hasAuthority) return null;
+    final host = uri.host.toLowerCase();
+    final platform = _platformForHost(host);
+    if (platform == null) return null;
+    final videoId = _videoId(uri);
+    if (videoId.isNotEmpty) {
+      return ShortVideoShareLink(platform: platform, videoId: videoId);
+    }
+    if (_shortHosts.contains(host) || _isTiktokSharePath(uri)) {
+      return ShortVideoShareLink(
+        platform: platform,
+        shortUrl: uri.toString(),
+      );
+    }
+    return null;
+  }
+
+  static ShortVideoPlatform? _platformForHost(String host) {
+    if (host == 'douyin.com' ||
+        host.endsWith('.douyin.com') ||
+        host == 'iesdouyin.com' ||
+        host.endsWith('.iesdouyin.com')) {
+      return ShortVideoPlatform.douyin;
+    }
+    if (host == 'tiktok.com' || host.endsWith('.tiktok.com')) {
+      return ShortVideoPlatform.tiktok;
+    }
+    return null;
+  }
+
+  /// 抖音 `www.douyin.com/video/<id>`、`iesdouyin.com/share/video/<id>`，
+  /// TikTok `www.tiktok.com/@user/video/<id>`，以及移动版的 `/v/<id>.html`。
+  static String _videoId(Uri uri) {
+    final segments = uri.pathSegments;
+    for (var i = 0; i < segments.length - 1; i++) {
+      final segment = segments[i].toLowerCase();
+      if (segment != 'video' && segment != 'v') continue;
+      final match = RegExp(r'^(\d+)').firstMatch(segments[i + 1]);
+      if (match != null) return match.group(1)!;
+    }
+    for (final key in const ['modal_id', 'item_id', 'video_id']) {
+      final value = uri.queryParameters[key];
+      if (value != null && RegExp(r'^\d+$').hasMatch(value)) return value;
+    }
+    return '';
+  }
+
+  /// 分享文本经常把 URL 和中文标点粘在一起，先去掉尾部标点。
+  static String _trimUrl(String value) {
+    var end = value.length;
+    while (end > 0) {
+      final char = value[end - 1];
+      if (const {
+        '，',
+        '。',
+        '！',
+        '？',
+        '；',
+        '：',
+        '）',
+        '】',
+        '》',
+        '」',
+        '』',
+        '”',
+        '’',
+        ',',
+        '.',
+        '!',
+        '?',
+        ';',
+        ':',
+        ')',
+        ']',
+        '}',
+        '>',
+      }.contains(char)) {
+        end--;
+        continue;
+      }
+      break;
+    }
+    return value.substring(0, end);
+  }
+
+  static const Set<String> _shortHosts = {
+    'v.douyin.com',
+    'vm.tiktok.com',
+    'vt.tiktok.com',
+  };
+
+  /// TikTok App 分享常见 `https://www.tiktok.com/t/ZT…/` 这种短链，
+  /// 和 vm/vt 一样要跟一次重定向才能拿到带 id 的地址。
+  static bool _isTiktokSharePath(Uri uri) {
+    final segments = uri.pathSegments;
+    return segments.length >= 2 && segments.first.toLowerCase() == 't';
+  }
+
+  static final RegExp _urlPattern = RegExp(
+    r'https?://[^\s<>"“”‘’]+',
+    caseSensitive: false,
+  );
+}
+
+/// 一条短视频。字段名与 WebDAV 同步用的 JSON 一一对应，Kumone 和 PiliPlus
+/// 读写同一个远端文件。
+class ShortVideo {
+  const ShortVideo({
+    required this.id,
+    required this.platform,
+    required this.desc,
+    required this.author,
+    required this.cover,
+    required this.durationMs,
+    required this.playUrl,
+    this.videoId = '',
+    this.updatedAt = 0,
+    this.playExpiresAt = 0,
+  });
+
+  final String id;
+  final String platform;
+  final String desc;
+  final String author;
+  final String cover;
+  final int durationMs;
+  final String playUrl;
+
+  /// 站点自己的视频 id（抖音是 `play_addr.uri`）。用它拼出来的地址不带过期
+  /// 签名，同步到别的手机、或者放几个小时之后都还能播。
+  final String videoId;
+  final double updatedAt;
+
+  /// `playUrl` 这条直链的真实过期时间（毫秒时间戳），0 表示未知。
+  ///
+  /// 与 [updatedAt] 是两件事：`updatedAt` 记的是「这条记录最后被写入」，
+  /// 同步/去重/补封面都会改它；这里只记 CDN 签名什么时候失效。
+  /// 播放路径用它判断能不能直接用这条地址，不再靠写入时间猜。
+  final int playExpiresAt;
+
+  /// 不带过期签名的播放地址；没有 `videoId` 时返回 null。
+  ///
+  /// [quality] 是给 CDN 的清晰度提示。以前这里写死 `ratio=720p`，于是任何
+  /// 设备只要回退到这条长期地址就被压成 720p——15PM 用户报「画中画有时明显
+  /// 很糊」就是这个：不是性能策略波及高配机，是兜底地址把画质写死了。
+  ///
+  /// 现在由调用方按设备能力给：6S 这类低内存机继续 720p（省流量、解码压力小），
+  /// 其它机型给 1080p。不传则不带 ratio，让服务端按原始清晰度返回。
+  String? stableUrl({String? quality}) {
+    if (videoId.isEmpty) return null;
+    final encoded = Uri.encodeComponent(videoId);
+    final ratio = (quality == null || quality.isEmpty)
+        ? ''
+        : '&ratio=$quality';
+    return platform == 'tiktok'
+        ? 'https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/play/'
+              '?video_id=$encoded$ratio&line=0'
+        : 'https://www.iesdouyin.com/aweme/v1/play/'
+              '?video_id=$encoded$ratio&line=0';
+  }
+
+  /// 跨 App 的唯一键（不同平台的数字 id 会撞）。
+  String get key => '$platform:$id';
+
+  String get title => desc.trim().isEmpty ? '短视频' : desc.trim();
+
+  /// 只保留能当缩略图用的封面地址。
+  ///
+  /// 平台的 `cover` 字段本身就是生成好的小图；`origin_cover` / `dynamic_cover`
+  /// 是原图和动图，6S 空间有限，一律不落库。不是 http(s) 地址（例如 `data:`
+  /// 内联大图）也直接丢掉——宁可显示占位图，也不把大图写进收藏缓存。
+  ///
+  /// 这里只做格式校验：URL 里看不出 `cover` 还是 `origin_cover`（同一 CDN、
+  /// 同一种变换串），所以「不存原图」不能靠在这里猜标记，而是靠调用点只把
+  /// 解析链路的 `video.cover` 传进来——原生 resolve 的 cover 有可能来自
+  /// `origin_cover` / `dynamic_cover` 回退，一律不写库（见 view.dart 的
+  /// `_backfillMetaRound`）。
+  static String thumbnailCover(String raw) {
+    var url = raw.trim();
+    if (url.isEmpty) return '';
+    // 有的接口给的是协议相对地址（//host/...）；补上 https 才能交给
+    // Image.network 加载，也避免把能用的缩略图当成空值丢掉。
+    if (url.startsWith('//')) url = 'https:$url';
+    final lower = url.toLowerCase();
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      return '';
+    }
+    return url;
+  }
+
+  String get durationText {
+    if (durationMs <= 0) return '--:--';
+    final total = durationMs ~/ 1000;
+    return '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
+  }
+
+  ShortVideo copyWith({
+    String? desc,
+    String? author,
+    String? cover,
+    int? durationMs,
+    String? playUrl,
+    String? videoId,
+    double? updatedAt,
+    int? playExpiresAt,
+  }) => ShortVideo(
+    id: id,
+    platform: platform,
+    desc: desc ?? this.desc,
+    author: author ?? this.author,
+    cover: cover ?? this.cover,
+    durationMs: durationMs ?? this.durationMs,
+    playUrl: playUrl ?? this.playUrl,
+    videoId: videoId ?? this.videoId,
+    updatedAt: updatedAt ?? this.updatedAt,
+    playExpiresAt: playExpiresAt ?? this.playExpiresAt,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'platform': platform,
+    'desc': desc,
+    'author': author,
+    'cover': ShortVideo.thumbnailCover(cover),
+    'durationMS': durationMs,
+    'playURL': playUrl,
+    'videoID': videoId,
+    'updatedAt': updatedAt,
+    'playExpiresAt': playExpiresAt,
+  };
+
+  factory ShortVideo.fromJson(Map<String, dynamic> json) {
+    final playUrl = '${json['playURL'] ?? json['playUrl'] ?? ''}';
+    return ShortVideo(
+      id: '${json['id'] ?? ''}',
+      platform: _normalizePlatform('${json['platform'] ?? ''}', playUrl),
+      desc: '${json['desc'] ?? ''}',
+      author: '${json['author'] ?? ''}',
+      cover: ShortVideo.thumbnailCover('${json['cover'] ?? ''}'),
+      durationMs: json['durationMS'] is num
+          ? (json['durationMS'] as num).toInt()
+          : int.tryParse('${json['durationMS'] ?? ''}') ?? 0,
+      playUrl: playUrl,
+      videoId: '${json['videoID'] ?? json['videoId'] ?? ''}',
+      updatedAt: (json['updatedAt'] as num?)?.toDouble() ?? 0,
+      playExpiresAt: (json['playExpiresAt'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  /// 远端文件可能是别的版本写的：平台名大小写不一、或者干脆没这个字段。
+  /// 认不出来就看播放地址的域名——别把 TikTok 的条目塞进抖音列表。
+  static String _normalizePlatform(String raw, String playUrl) {
+    final value = raw.trim().toLowerCase();
+    if (value.contains('tiktok') || value == 'tt') return 'tiktok';
+    if (value.contains('douyin') || value == 'dy' || value == '抖音') {
+      return 'douyin';
+    }
+    if (playUrl.toLowerCase().contains('tiktok')) return 'tiktok';
+    return 'douyin';
+  }
+}
+
+/// 原生重新解析直链时顺手带回来的视频元数据。
+///
+/// 只用来补标题 / 作者 / 封面 / 时长；`url` 仍是可播直链。
+class ShortVideoResolved {
+  const ShortVideoResolved({
+    required this.url,
+    this.title = '',
+    this.author = '',
+    this.cover = '',
+    this.durationMs = 0,
+    this.expiresAt = 0,
+  });
+
+  final String url;
+  final String title;
+  final String author;
+  final String cover;
+  final int durationMs;
+
+  /// 这条直链的过期时间（毫秒时间戳），0 表示未知。
+  ///
+  /// 以前判断直链新不新鲜用的是收藏条目的 `updatedAt`——那是「这条记录最后
+  /// 一次被写入的时间」，跟 CDN 签名什么时候失效毫无关系。15PM 解析完同步到
+  /// 6S 的条目 `updatedAt` 是同步那一刻，直链却早就过期，于是被判成「新鲜」
+  /// 直接丢给播放器，必然播不了。
+  ///
+  /// 现在从直链本身取：CDN 的 `Expires` 头 / URL 里的 `expire`/`x-expires`
+  /// 参数。取不到就是 0，调用方按「未知」处理（宁可多解析一次）。
+  final int expiresAt;
+
+  /// 这条直链是否还值得直接用。
+  ///
+  /// 留 5 分钟余量：解析完成到真正起播之间还要走 setDataSource，掐着点用
+  /// 很容易刚好在起播那一刻过期。未知过期时间（0）视为「不确定」，由调用方
+  /// 决定——播放路径上宁可当它不新鲜，多解析一次也不要把 403 丢给用户。
+  bool get isFresh {
+    if (expiresAt <= 0) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return expiresAt - now > 5 * 60 * 1000;
+  }
+}
+
+/// 一次增量解析的结果。
+///
+/// `skipped` 是只看了 id 就跳过的条数，`parsed` 是真正进入逐条字段解析的条数；
+/// 两者相加等于响应里可识别的条目总数（不含解析失败的条目）。
+class ShortVideoParseResult {
+  const ShortVideoParseResult({
+    this.videos = const [],
+    this.updates = const [],
+    this.skipped = 0,
+    this.parsed = 0,
+  });
+
+  final List<ShortVideo> videos;
+
+  /// 已存在、但本次响应里带回了新字段（主要是封面）的条目。
+  ///
+  /// 直接同步先拿到收藏列表、随后才收到详情响应时，详情里的封面不能因为
+  /// key 已存在就被整条跳过。
+  final List<ShortVideo> updates;
+
+  final int skipped;
+  final int parsed;
+
+  int get count => videos.length;
+}
+
+abstract final class ShortVideoParser {
+  /// 解析网页里截获的一段 JSON。
+  ///
+  /// 抖音是 `aweme_list` / `aweme_detail`，TikTok 是 `itemList` / `itemStruct`；
+  /// `video` 字段名也不同（`play_addr` vs `playAddr`），`duration` 一个是
+  /// 毫秒一个是秒。
+  static List<ShortVideo> fromResponseBody(
+    String body,
+    ShortVideoPlatform platform,
+  ) {
+    if (body.length < 40) return const [];
+    if (!platform.markers.any(body.contains)) return const [];
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return const [];
+      return fromJsonObject(decoded.cast<String, dynamic>(), platform);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static List<ShortVideo> fromJsonObject(
+    Map<String, dynamic> root,
+    ShortVideoPlatform platform,
+  ) {
+    return _itemMaps(root)
+        .map((e) => _fromItem(e, platform))
+        .whereType<ShortVideo>()
+        .toList();
+  }
+
+  /// 只解析还没见过的条目。
+  ///
+  /// 旧流程每条响应都整段解析，一个收藏夹几百条时，加一个好视频也要把所有旧
+  /// 条目重新走一遍字段提取。这里先只取 id 与 [knownKeys] 比对，命中就跳过，
+  /// 不再构造 `ShortVideo`——平台列表必须重拉时，旧条目的成本只剩一次
+  /// 字符串比较。
+  static ShortVideoParseResult parseIncremental(
+    String body,
+    ShortVideoPlatform platform, {
+    required Set<String> knownKeys,
+    Set<String> fillKeys = const {},
+  }) {
+    if (body.length < 40) return const ShortVideoParseResult();
+    if (!platform.markers.any(body.contains)) {
+      return const ShortVideoParseResult();
+    }
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return const ShortVideoParseResult();
+      final items = _itemMaps(decoded.cast<String, dynamic>());
+      final videos = <ShortVideo>[];
+      final updates = <ShortVideo>[];
+      final seen = <String>{};
+      final filled = <String>{};
+      var skipped = 0;
+      var parsed = 0;
+      for (final item in items) {
+        final id = _itemId(item);
+        if (id.isEmpty) {
+          skipped++;
+          continue;
+        }
+        final key = '${platform.id}:$id';
+        if (!knownKeys.contains(key)) {
+          // 新增条目照旧：同一段响应里重复出现只算一次。
+          if (!seen.add(key)) {
+            skipped++;
+            continue;
+          }
+          parsed++;
+          final video = _fromItem(item, platform);
+          if (video != null) videos.add(video);
+          continue;
+        }
+        // 已知但还缺封面：允许再解析一次，从详情响应里把封面补回来。
+        // 只有真正拿到封面才标记 key，否则同一响应里后面带封面的详情会被
+        // 前面无封面的条目挡住；每个 key 最多回传一条 update。
+        if (fillKeys.contains(key) && !filled.contains(key)) {
+          parsed++;
+          final video = _fromItem(item, platform);
+          if (video != null && video.cover.isNotEmpty) {
+            updates.add(video);
+            filled.add(key);
+          }
+          continue;
+        }
+        skipped++;
+      }
+      return ShortVideoParseResult(
+        videos: videos,
+        updates: updates,
+        skipped: skipped,
+        parsed: parsed,
+      );
+    } catch (_) {
+      return const ShortVideoParseResult();
+    }
+  }
+
+  /// 从响应对象里取出所有候选条目（不解析字段）。
+  static List<Map<String, dynamic>> _itemMaps(Map<String, dynamic> root) {
+    for (final key in const [
+      'aweme_list',
+      'itemList',
+      'item_list',
+      'awemeList',
+    ]) {
+      final list = root[key];
+      if (list is List) {
+        return list
+            .whereType<Map>()
+            .map((e) => e.cast<String, dynamic>())
+            .toList();
+      }
+    }
+    for (final key in const ['aweme_detail', 'itemStruct', 'itemInfo']) {
+      final detail = root[key];
+      if (detail is Map) return [detail.cast<String, dynamic>()];
+    }
+    // 少数接口把列表再包一层 data。
+    final data = root['data'];
+    if (data is List) {
+      final items = data
+          .whereType<Map>()
+          .map((e) => e.cast<String, dynamic>())
+          .toList();
+      if (items.isNotEmpty) return items;
+    }
+    if (data is Map) {
+      final nested = _itemMaps(data.cast<String, dynamic>());
+      if (nested.isNotEmpty) return nested;
+    }
+    return const [];
+  }
+
+  /// 与 `_fromItem` 完全一致的 id 取法，避免判重和解析认的不是同一条。
+  static String _itemId(Map<String, dynamic> item) {
+    final nested = item['itemStruct'];
+    final source = nested is Map ? nested.cast<String, dynamic>() : item;
+    return '${source['aweme_id'] ?? source['id'] ?? item['aweme_id'] ?? item['id'] ?? ''}';
+  }
+
+  static ShortVideo? _fromItem(
+    Map<String, dynamic> item,
+    ShortVideoPlatform platform,
+  ) {
+    // 有的接口把条目包一层：{ "itemStruct": { ... } }（App 端格式）。
+    final nested = item['itemStruct'];
+    final source = nested is Map ? nested.cast<String, dynamic>() : item;
+
+    final id = _itemId(item);
+    if (id.isEmpty) return null;
+    final video = source['video'] ?? item['video'];
+    if (video is! Map) return null;
+    final videoMap = video.cast<String, dynamic>();
+
+    String? playUrl;
+    var durationMs = 0;
+    var cover = '';
+    var videoId = '';
+
+    switch (platform) {
+      case ShortVideoPlatform.douyin:
+        playUrl = _firstUrl(videoMap, const [
+          'play_addr_h264',
+          'play_addr',
+          'download_addr',
+        ]);
+        videoId = _uri(videoMap);
+        durationMs = _int(videoMap['duration']) ?? 0;
+        cover =
+            _coverUrl(videoMap, const ['cover', 'coverUrl', 'cover_url']) ??
+            _coverUrl(source, const ['cover', 'coverUrl', 'cover_url']) ??
+            '';
+      case ShortVideoPlatform.tiktok:
+        playUrl = _tiktokPlayUrl(videoMap);
+        videoId = _string(videoMap['id']) ?? _string(videoMap['videoID']) ?? '';
+        // TikTok 的 duration 是秒。
+        durationMs = (_int(videoMap['duration']) ?? 0) * 1000;
+        cover =
+            _coverUrl(videoMap, const ['cover', 'coverUrl', 'cover_url']) ??
+            _coverUrl(source, const ['cover', 'coverUrl', 'cover_url']) ??
+            '';
+    }
+
+    if (playUrl == null || playUrl.isEmpty) return null;
+
+    final author = source['author'];
+    return ShortVideo(
+      id: id,
+      platform: platform.id,
+      desc: _string(source['desc']) ?? _string(item['desc']) ?? '',
+      author: author is Map
+          ? (_string(author['nickname']) ?? _string(author['uniqueId']) ?? '')
+          : '',
+      cover: cover,
+      durationMs: durationMs,
+      playUrl: playUrl,
+      videoId: videoId,
+      updatedAt: DateTime.now().millisecondsSinceEpoch.toDouble(),
+    );
+  }
+
+  /// 抖音的 `video.play_addr.uri`，形如 `v0300fg10000cj2m3k3c77u7v6k0`。
+  static String _uri(Map<String, dynamic> video) {
+    for (final key in const [
+      'play_addr',
+      'play_addr_h264',
+      'download_addr',
+    ]) {
+      final entry = video[key];
+      if (entry is Map) {
+        final value = _string(entry['uri']);
+        if (value != null && value.isNotEmpty) return value;
+      }
+    }
+    return '';
+  }
+
+  static String? _tiktokPlayUrl(Map<String, dynamic> video) {
+    // 网页接口是字符串，App 接口是 { "UrlList": [...] }，两种都认。
+    for (final key in const [
+      'playAddr',
+      'downloadAddr',
+      'play_addr',
+      'download_addr',
+    ]) {
+      final entry = video[key];
+      final direct = _string(entry);
+      if (direct != null && direct.isNotEmpty) return direct;
+      final fromMap = _urlFromMap(entry);
+      if (fromMap != null) return fromMap;
+    }
+    final bitrates = video['bitrateInfo'];
+    if (bitrates is List) {
+      for (final entry in bitrates) {
+        if (entry is Map) {
+          final play = entry['PlayAddr'];
+          if (play is Map) {
+            final urls = play['UrlList'];
+            if (urls is List) {
+              for (final url in urls) {
+                if (url is String && url.isNotEmpty) return url;
+              }
+            }
+          }
+        }
+      }
+    }
+    return _firstUrl(video, const ['play_addr', 'download_addr']);
+  }
+
+  /// `{ "UrlList": [...] }` / `{ "url_list": [...] }`
+  static String? _urlFromMap(Object? entry) {
+    if (entry is! Map) return null;
+    for (final key in const ['UrlList', 'url_list', 'urlList']) {
+      final urls = entry[key];
+      if (urls is! List) continue;
+      for (final url in urls) {
+        if (url is String && url.isNotEmpty) return url;
+      }
+    }
+    return null;
+  }
+
+  static String? _firstUrl(Map<String, dynamic> container, List<String> keys) {
+    for (final key in keys) {
+      final entry = container[key];
+      if (entry is! Map) continue;
+      final urls = entry['url_list'];
+      if (urls is! List) continue;
+      for (final url in urls) {
+        if (url is String && url.isNotEmpty) return url;
+      }
+    }
+    return null;
+  }
+
+  /// 只从缩略图字段取封面：`cover` 既可能是字符串，也可能是
+  /// `{ "url_list": [...] }` / `{ "UrlList": [...] }`，老接口还有 `{ "url": … }`。
+  /// 取到的地址统一过 [ShortVideo.thumbnailCover]，非 http(s) 一律丢弃。
+  static String? _coverUrl(
+    Map<String, dynamic> container,
+    List<String> keys,
+  ) {
+    for (final key in keys) {
+      final entry = container[key];
+      final direct = _string(entry);
+      if (direct != null) {
+        final url = ShortVideo.thumbnailCover(direct);
+        if (url.isNotEmpty) return url;
+      }
+      final fromMap = _urlFromMap(entry);
+      if (fromMap != null) {
+        final url = ShortVideo.thumbnailCover(fromMap);
+        if (url.isNotEmpty) return url;
+      }
+      if (entry is Map) {
+        final single = _string(entry['url']);
+        if (single != null) {
+          final url = ShortVideo.thumbnailCover(single);
+          if (url.isNotEmpty) return url;
+        }
+      }
+    }
+    return null;
+  }
+
+  static String? _string(Object? value) {
+    if (value is String) return value;
+    if (value is num) return value.toString();
+    return null;
+  }
+
+  static int? _int(Object? value) {
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value);
+    return null;
+  }
+}
+
+/// 两个 App 共用的远端文件格式。
+class ShortVideoSyncDocument {
+  const ShortVideoSyncDocument({
+    this.version = 1,
+    this.updatedAt = 0,
+    this.items = const [],
+  });
+
+  final int version;
+  final double updatedAt;
+  final List<ShortVideo> items;
+
+  Map<String, dynamic> toJson() => {
+    'version': version,
+    'updatedAt': updatedAt,
+    'items': items.map((e) => e.toJson()).toList(),
+  };
+
+  factory ShortVideoSyncDocument.fromJson(Map<String, dynamic> json) {
+    final raw = json['items'];
+    return ShortVideoSyncDocument(
+      version: (json['version'] as num?)?.toInt() ?? 1,
+      updatedAt: (json['updatedAt'] as num?)?.toDouble() ?? 0,
+      items: raw is List
+          ? raw
+                .whereType<Map>()
+                .map((e) => ShortVideo.fromJson(e.cast<String, dynamic>()))
+                .toList()
+          : const [],
+    );
+  }
+}
+
+/// 按 `platform:id` 取并集；同一条以 `updatedAt` 更新的为准。
+/// 胜出的那条如果播放直链是空的，用另一条的直链补上。
+List<ShortVideo> mergeShortVideos(
+  List<ShortVideo> local,
+  List<ShortVideo> remote,
+) {
+  final order = <String>[];
+  final byKey = <String, ShortVideo>{};
+
+  for (final video in [...local, ...remote]) {
+    final key = video.key;
+    final existing = byKey[key];
+    if (existing == null) {
+      byKey[key] = video;
+      order.add(key);
+      continue;
+    }
+    final winner = video.updatedAt > existing.updatedAt ? video : existing;
+    final loser = identical(winner, video) ? existing : video;
+    var playUrl = winner.playUrl;
+    if (playUrl.isEmpty) playUrl = existing.playUrl;
+    if (playUrl.isEmpty) playUrl = video.playUrl;
+    var videoId = winner.videoId;
+    if (videoId.isEmpty) videoId = existing.videoId;
+    if (videoId.isEmpty) videoId = video.videoId;
+    // 另一台设备 / 旧版本写进来的条目可能没有封面：合并时用另一侧的缩略图
+    // 补上，别让更新的那条把封面冲掉。
+    final cover = ShortVideo.thumbnailCover(
+      winner.cover.trim().isNotEmpty ? winner.cover : loser.cover,
+    );
+    byKey[key] = winner.copyWith(
+      cover: cover,
+      playUrl: playUrl,
+      videoId: videoId,
+    );
+  }
+
+  return order.map((key) => byKey[key]!).toList();
+}
+
+/// TikTok 的 \weme/v1/play/\ 只认 App 的 UA，桌面 Safari 的 UA 会被直接拒掉，
+/// 探出来全是 403——同步过来的 TikTok 一条都播不了就是这个原因。
+///
+/// 放在 models.dart 而不是 queue.dart：queue 和 web 都要用它，放 queue 会让
+/// web 反向 import queue 形成循环。
+const tiktokAppUserAgent =
+    'com.zhiliaoapp.musically/2022803040 (Linux; U; Android 12; en; '
+    'Pixel 6; Build/SQ3A.220705.004;tt-ok/3.12.13.4-tiktok) '
+    'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 '
+    'Chrome/99.0.4844.88 Mobile Safari/537.36';
