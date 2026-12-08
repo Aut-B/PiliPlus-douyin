@@ -2078,7 +2078,8 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     pick: String,
     status: Int = 0,
     dns: String = "",
-    error: String = ""
+    error: String = "",
+    stats: String = ""
   ) {
     let uaKind = ua.contains("Mobile") || ua.contains("Android")
       ? "mobile"
@@ -2095,6 +2096,13 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     if !error.isEmpty {
       line += " error=\(error)"
     }
+    // WebView 放弃时把页面里的请求统计一起落盘：`seen=0` 说明它压根没发出
+    // 任何 XHR/fetch（那就是 UA/登录态的问题）；`seen>0 但 apiLike=0` 说明
+    // 发的是静态资源、没走到 item 接口；`interesting=0` 说明响应体里没有
+    // 我们认的字段名。三种情况修法完全不同，没有这行就只能猜。
+    if !stats.isEmpty {
+      line += " \(stats)"
+    }
     PipTrace.log(line)
   }
 
@@ -2106,15 +2114,15 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       platform == "douyin" ? .mobile : .desktop
     let controller = WKUserContentController()
     controller.add(self, name: ShortVideoPlayResolver.handlerName)
-    if platform == "douyin" {
-      controller.addUserScript(
-        WKUserScript(
-          source: ShortVideoPlayResolver.hookScript,
-          injectionTime: .atDocumentStart,
-          forMainFrameOnly: false
-        )
+    // 两个平台都注入：TikTok 以前只在 douyin 分支注入，等于它的 WebView
+    // 从来没有任何拦截能力，`webview` 行永远 bytes=0。
+    controller.addUserScript(
+      WKUserScript(
+        source: ShortVideoPlayResolver.hookScript,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false
       )
-    }
+    )
     config.userContentController = controller
     let web = WKWebView(
       frame: CGRect(x: 0, y: 0, width: 390, height: 844),
@@ -2153,15 +2161,26 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       // 放弃时也留一条诊断：否则 diag 里只有「没有 play-resolve 行」，
       // 分不清是没走到解析还是 webview 一直没命中。WKWebView 不暴露页面
       // 下载字节，这里 bytes 记 0。
-      traceResolve(
-        source: "webview",
-        candidate: candidate,
-        ua: effectiveUserAgent(),
-        bytes: 0,
-        elapsedMs: Int(Date().timeIntervalSince(pageStartedAt) * 1000),
-        pick: "none"
-      )
-      finish(uriFallback, reason: failureReason())
+      //
+      // 但要先问一次页面里的统计：`webview-reqs seen=N apiLike=N hosts=[…]`
+      // 才能回答「WebView 到底有没有发出 item 请求」。只报数字，不带正文。
+      let giveUpCandidate = candidate
+      let giveUpElapsed = Int(Date().timeIntervalSince(pageStartedAt) * 1000)
+      let giveUpUA = effectiveUserAgent()
+      web.evaluateJavaScript("window.__piliReqStats || ''") { [weak self] value, _ in
+        guard let self else { return }
+        let stats = (value as? String) ?? ""
+        self.traceResolve(
+          source: "webview",
+          candidate: giveUpCandidate,
+          ua: giveUpUA,
+          bytes: 0,
+          elapsedMs: giveUpElapsed,
+          pick: "none",
+          stats: stats
+        )
+        self.finish(self.uriFallback, reason: self.failureReason())
+      }
       return
     }
     // 第 7 / 13 个 tick 依次换下一个候选页：
@@ -2232,7 +2251,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     }
   }
 
-  private func consume(_ text: String) {
+  private func consume(_ text: String, stats: String = "") {
     // 144 的 main-stack 抓到：这里在**主线程**对整段（可达 60 万字符）网页文本做
     // parseMeta/pick，内部 split 全量切分，6S 上单次可达 5.3 秒，把主线程直接堵死
     // （画面/滑动全卡）。改成在后台线程解析，只在主线程回写状态/finish。
@@ -2240,6 +2259,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     let candidateIndex = self.candidate
     let ua = self.effectiveUserAgent()
     let elapsedMs = Int(Date().timeIntervalSince(self.pageStartedAt) * 1000)
+    let hookStats = stats
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self else { return }
       PipTrace.setPhase("play-parse")
@@ -2277,7 +2297,8 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
             ua: ua,
             bytes: pageBytes,
             elapsedMs: elapsedMs,
-            pick: pickedSource
+            pick: pickedSource,
+            stats: hookStats
           )
           self.finish(pickedURL)
           return
@@ -2414,7 +2435,9 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     }
     if let body = message.body as? [String: Any],
        let text = body["body"] as? String {
-      consume(text)
+      // 命中时顺带把请求统计记下来：能看出这次成功是靠多少个请求换来的，
+      // 以及 TikTok 到底是走了 item 接口还是静态页。
+      consume(text, stats: (body["stats"] as? String) ?? "")
     } else if let text = message.body as? String {
       consume(text)
     }
@@ -2426,16 +2449,68 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     if (window.__piliShortVideoResolver) { return; }
     window.__piliShortVideoResolver = true;
     var HANDLER = 'shortvideo_resolve';
+    var STATS = { seen: 0, interesting: 0, sent: 0, apiLike: 0, hosts: {} };
     function interesting(text) {
       if (!text || text.length < 80) { return false; }
-      return text.indexOf('play_addr') >= 0 || text.indexOf('url_list') >= 0;
+      // TikTok 的 item 响应是 camelCase：`playAddr` / `bitrateInfo` /
+      // `video.playAddr`，没有下划线的 `play_addr`、也不一定带 `url_list`。
+      // 209 之前这里只认 snake_case，TikTok 就算发出了 item 请求也会被丢掉。
+      return text.indexOf('play_addr') >= 0
+        || text.indexOf('url_list') >= 0
+        || text.indexOf('playAddr') >= 0
+        || text.indexOf('bitrateInfo') >= 0;
     }
+    // 只统计、不回传正文：用来回答「WebView 到底有没有发出 item 请求」。
+    // 208/209 的 webview 行一直是 bytes=0，分不清是没发请求、还是发了被
+    // interesting() 丢掉。这里把每个响应按 host 计数，最后随第一条命中一起报。
+    function note(url, text) {
+      try {
+        STATS.seen++;
+        var u = String(url || '');
+        var host = '';
+        var m = u.match(/^https?:\/\/([^\/?#]+)/i);
+        if (m) { host = m[1].toLowerCase(); }
+        if (host) { STATS.hosts[host] = (STATS.hosts[host] || 0) + 1; }
+        if (u.indexOf('/api/') >= 0 || u.indexOf('item') >= 0
+            || u.indexOf('aweme') >= 0) { STATS.apiLike++; }
+        // 每次请求都刷新一次快照，原生在放弃时直接读，不用再算。
+        window.__piliReqStats = statsSnapshot();
+      } catch (e) {}
+    }
+    function statsSnapshot() {
+      try {
+        var parts = [];
+        for (var h in STATS.hosts) {
+          if (STATS.hosts.hasOwnProperty(h)) {
+            parts.push(h + '=' + STATS.hosts[h]);
+          }
+        }
+        return 'webview-reqs seen=' + STATS.seen
+          + ' apiLike=' + STATS.apiLike
+          + ' interesting=' + STATS.interesting
+          + ' sent=' + STATS.sent
+          + ' hosts=[' + parts.join(',') + ']';
+      } catch (e) { return ''; }
+    }
+    // 暴露给原生：放弃时（一条响应都没命中）也要能问出「发了几个请求」。
+    function publishStats() {
+      try {
+        window.__piliReqStats = statsSnapshot();
+      } catch (e) {}
+    }
+    // 先写一次：即使一个请求都没发，原生 evaluateJavaScript 也能拿到
+    // `seen=0` 而不是空串，这才是「WebView 压根没发 XHR」的确证。
+    publishStats();
     function post(url, text) {
       try {
+        note(url, text);
         if (!interesting(text)) { return; }
+        STATS.interesting++;
+        STATS.sent++;
         window.webkit.messageHandlers[HANDLER].postMessage({
           url: String(url || ''),
-          body: text
+          body: text,
+          stats: statsSnapshot()
         });
       } catch (e) {}
     }
