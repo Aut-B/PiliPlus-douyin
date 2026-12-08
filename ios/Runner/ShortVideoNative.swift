@@ -1719,8 +1719,14 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   /// `play_addr.uri` 拼出来的官方播放接口（302 到 mp4），直链找不到时兜底。
   private var uriFallback: String?
   private var uriFoundAt = 0
+  /// 当前预取到第几个候选页（0=embed/v2，1=@i/video）。
+  private var prefetchIndex = 0
+  /// 当前候选页是否已经用过「原地重试」额度，避免死循环重试。
+  private var prefetchRetried = false
   /// 当前候选页开始加载的时刻，用于诊断 elapsedMs。
   private var pageStartedAt = Date()
+  /// 出口 A/B 探针的逐行结果，按探针名索引；只在候选页全失败时填。
+  private var egressLines: [String: String] = [:]
 
   init(
     videoId: String,
@@ -1775,8 +1781,21 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     return userAgent
   }
 
+  /// TikTok 预取候选页，按命中概率排序。
+  ///
+  /// `embed/v2/<id>` 是播放器内嵌页，即使没有规范用户名也会把 playAddr 写进
+  /// 页面 JSON；`@i/video/<id>` 是非规范路径，TikTok 常回一个 200 的壳页
+  /// （208 诊断里 `bytes=163003 pick=none` 就是这种），所以它排第二。
+  private func prefetchPages() -> [String] {
+    return [
+      "https://www.tiktok.com/embed/v2/\(videoId)",
+      "https://www.tiktok.com/@i/video/\(videoId)",
+    ]
+  }
+
   private func prefetch() {
-    guard let url = URL(string: pages()[0]) else {
+    let list = prefetchPages()
+    guard let url = URL(string: list[0]) else {
       startWebView()
       return
     }
@@ -1786,6 +1805,8 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     ShortVideoCookies.header(for: "tiktok.com") { [self] cookie in
       DispatchQueue.main.async {
         guard !self.finished else { return }
+        self.prefetchIndex = 0
+        self.prefetchRetried = false
         self.prefetch(url: url, ua: ua, cookie: cookie)
       }
     }
@@ -1795,9 +1816,13 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     // 只服务 TikTok（start() 里抖音直接走 WKWebView）：移动 Safari UA 只需
     // 下载约 150KB（桌面 UA 约 410KB），playAddr / desc / nickname / cover /
     // duration 一样齐全。
+    //
+    // 208 证据：同一台 iPad 上 `www.tiktok.com` 取页时通时不通，失败的两次
+    // `elapsedMs` 正好 8001（旧上限 8s），成功两次 2513/4533。所以超时抬到
+    // 12s，并且失败时先原地重试一次再换候选页——单次超时不代表这条路不通。
     let startedAt = Date()
     var request = URLRequest(url: url)
-    request.timeoutInterval = 8
+    request.timeoutInterval = 12
     request.setValue(ua, forHTTPHeaderField: "User-Agent")
     request.setValue("https://www.tiktok.com/", forHTTPHeaderField: "Referer")
     request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
@@ -1812,7 +1837,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     prefetchSession = session
     // 必须强引用 self：prefetch 阶段还没有 webView 持有 resolver，
     // 弱引用会让对象在请求返回前就释放掉。
-    let task = session.dataTask(with: request) { [self] data, _, _ in
+    let task = session.dataTask(with: request) { [self] data, response, error in
       var picked: (url: String, source: String)?
       var foundMeta = ShortVideoPlayMeta()
       if let data = data, data.count > 1024, data.count < 4_000_000,
@@ -1825,22 +1850,63 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       }
       let bytes = data?.count ?? 0
       let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+      // 连接阶段超时时 URLSession 不给任何对端信息，只能自己解一次 DNS，
+      // 用来区分「解析到坏 IP / IPv6 黑洞」和「服务端明确拒绝」。
+      let dns = bytes == 0
+        ? ShortVideoPlayResolver.resolveAddresses(url.host ?? "")
+        : ""
+      var errorText = ""
+      if let error = error as NSError? {
+        errorText = "\(error.domain)#\(error.code)"
+      }
+      let index = self.prefetchIndex
+      let retried = self.prefetchRetried
       DispatchQueue.main.async {
         self.prefetchSession?.finishTasksAndInvalidate()
         self.prefetchSession = nil
         guard !self.finished else { return }
         self.traceResolve(
           source: "prefetch",
-          candidate: 0,
+          candidate: index,
           ua: ua,
           bytes: bytes,
           elapsedMs: elapsedMs,
-          pick: picked?.source ?? "none"
+          pick: picked?.source ?? "none",
+          status: status,
+          dns: dns,
+          error: errorText
         )
         if let picked = picked {
           self.meta.merge(foundMeta)
           self.finish(picked.url)
-        } else {
+          return
+        }
+        // 第一次失败先原地重试一次（间歇连接超时），只重试一次。
+        if !retried {
+          self.prefetchRetried = true
+          self.prefetch(url: url, ua: ua, cookie: cookie)
+          return
+        }
+        // 重试仍失败，换下一个候选页（重试额度不重置，总尝试次数有上限）。
+        let list = self.prefetchPages()
+        let next = index + 1
+        if next < list.count, let nextURL = URL(string: list[next]) {
+          self.prefetchIndex = next
+          self.prefetch(url: nextURL, ua: ua, cookie: cookie)
+          return
+        }
+        // 候选页全失败：先跑一次出口 A/B 探针，再退回 WebView。
+        //
+        // 208（iPad14,5 / iPadOS 27.2）的失败行只有 `bytes=0 elapsedMs=8001`，
+        // 分不清是解析不到 IP、TCP 被丢、还是服务端直接 4xx。
+        //
+        // 注意别把两条路径的证据混着用：`diag_cache.log` 里那串 HTTP 400 全部
+        // 来自 CDN / `api16..22` 播放接口，**不是页面**；页面这一侧 iPad 是
+        // `dart-resolve status=-1 pageMs=8002 pageBytes=0`，即连接阶段就没了，
+        // 根本没拿到状态码。所以探针必须自己把 DNS / TCP / TLS / HTTP 分开记。
+        self.probeEgress(cookie: cookie) {
+          guard !self.finished else { return }
           self.startWebView()
         }
       }
@@ -1848,24 +1914,188 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     task.resume()
   }
 
+  /// 出口 A/B 探针：把「连不上」拆成 DNS / TCP / TLS / HTTP 四段。
+  ///
+  /// 三组请求用同一个移动 UA、同一个 6s 超时，只有 Cookie 不同：
+  ///   - `nocookie`：无 Cookie 头取同一个视频页
+  ///   - `withcookie`：带当前 cookie 罐取同一个视频页
+  ///   - `home`：带 Cookie 取 `tiktok.com` 首页（最小页面，排除路径因素）
+  ///
+  /// 判读（日志最后一行 `egress verdict=…`）：
+  ///   - `cookie-poison`：无 Cookie 2xx、带 Cookie 4xx → 罐里有坏 cookie，
+  ///     清掉 TikTok 域即可，和网络、签名都无关
+  ///   - `egress-unreachable`：三组都 status=0 → DNS/出口不通（容器/代理层）
+  ///   - `egress-rejected`：三组都 4xx → 该出口 IP 被 TikTok 整体拒
+  ///   - `mixed`：三组不一致，按行看
+  ///
+  /// 只在「所有候选页都失败」时跑，成功路径不受影响。
+  private func probeEgress(cookie: String, completion: @escaping () -> Void) {
+    guard !finished else {
+      completion()
+      return
+    }
+    egressLines.removeAll()
+    let page = "https://www.tiktok.com/@i/video/\(videoId)"
+    let targets: [(name: String, url: String, cookie: String)] = [
+      ("nocookie", page, ""),
+      ("withcookie", page, cookie),
+      ("home", "https://www.tiktok.com/", cookie),
+    ]
+    let group = DispatchGroup()
+    let lock = NSLock()
+    for target in targets {
+      guard let url = URL(string: target.url) else { continue }
+      group.enter()
+      var request = URLRequest(url: url)
+      request.timeoutInterval = 6
+      request.setValue(
+        ShortVideoPlayResolver.mobileUA,
+        forHTTPHeaderField: "User-Agent"
+      )
+      request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+      if !target.cookie.isEmpty {
+        request.setValue(target.cookie, forHTTPHeaderField: "Cookie")
+      }
+      let config = URLSessionConfiguration.ephemeral
+      config.httpShouldSetCookies = false
+      config.httpCookieStorage = nil
+      let session = URLSession(configuration: config)
+      let startedAt = Date()
+      let name = target.name
+      let task = session.dataTask(with: request) { [self] data, response, error in
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let bytes = data?.count ?? 0
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        var errorText = ""
+        if let error = error as NSError? {
+          errorText = "\(error.domain)#\(error.code)"
+        }
+        let dns = bytes == 0
+          ? ShortVideoPlayResolver.resolveAddresses(url.host ?? "")
+          : ""
+        var line = "egress probe=\(name) status=\(status) "
+          + "bytes=\(bytes) elapsedMs=\(elapsedMs)"
+        if !dns.isEmpty {
+          line += " dns=\(dns)"
+        }
+        if !errorText.isEmpty {
+          line += " error=\(errorText)"
+        }
+        lock.lock()
+        egressLines[name] = line
+        lock.unlock()
+        session.finishTasksAndInvalidate()
+        group.leave()
+      }
+      task.resume()
+    }
+    group.notify(queue: .main) { [self] in
+      for name in ["nocookie", "withcookie", "home"] {
+        if let line = egressLines[name] {
+          PipTrace.log(line)
+        }
+      }
+      // 判读必须按数值，不能用 contains("status=4")：那会把 403 和 4 混为
+      // 一谈，也会让 200 与 2 混淆。
+      func statusOf(_ name: String) -> Int {
+        guard let line = egressLines[name],
+              let range = line.range(of: "status=") else { return -1 }
+        let rest = line[range.upperBound...]
+        let digits = rest.prefix { $0.isNumber }
+        return Int(digits) ?? -1
+      }
+      let noCookie = statusOf("nocookie")
+      let withCookie = statusOf("withcookie")
+      let home = statusOf("home")
+      let statuses = [noCookie, withCookie, home].filter { $0 >= 0 }
+      func isOK(_ code: Int) -> Bool { code >= 200 && code < 300 }
+      func is4xx(_ code: Int) -> Bool { code >= 400 && code < 500 }
+      let verdict: String
+      if isOK(noCookie) && is4xx(withCookie) {
+        verdict = "cookie-poison"
+      } else if !statuses.isEmpty && statuses.allSatisfy({ $0 == 0 }) {
+        verdict = "egress-unreachable"
+      } else if !statuses.isEmpty && statuses.allSatisfy(is4xx) {
+        verdict = "egress-rejected"
+      } else if statuses.isEmpty {
+        verdict = "no-probe-result"
+      } else {
+        verdict = "mixed"
+      }
+      PipTrace.log("egress verdict=\(verdict) videoId=\(videoId)")
+      completion()
+    }
+  }
+
+  /// 解析主机名到 IP，只用于诊断（判断是不是连到了坏 IP / 只拿到 IPv6）。
+  private static func resolveAddresses(_ host: String) -> String {
+    guard !host.isEmpty else { return "unresolved" }
+    var hints = addrinfo(
+      ai_flags: AI_ADDRCONFIG,
+      ai_family: AF_UNSPEC,
+      ai_socktype: SOCK_STREAM,
+      ai_protocol: 0,
+      ai_addrlen: 0,
+      ai_canonname: nil,
+      ai_addr: nil,
+      ai_next: nil
+    )
+    var info: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, "443", &hints, &info) == 0, let head = info else {
+      return "unresolved"
+    }
+    defer { freeaddrinfo(head) }
+    var out: [String] = []
+    var node: UnsafeMutablePointer<addrinfo>? = head
+    while let cur = node, out.count < 4 {
+      var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      if getnameinfo(
+        cur.pointee.ai_addr,
+        cur.pointee.ai_addrlen,
+        &buf,
+        socklen_t(buf.count),
+        nil,
+        0,
+        NI_NUMERICHOST
+      ) == 0 {
+        let ip = String(cString: buf)
+        if !out.contains(ip) { out.append(ip) }
+      }
+      node = cur.pointee.ai_next
+    }
+    return out.isEmpty ? "unresolved" : out.joined(separator: ",")
+  }
+
   /// 解析路径诊断：下一份 diag 直接看出这次走 prefetch 还是 webview、
-  /// 第几个候选、哪种 UA、下了多少字节、花了多久、pick 命中哪条分支。
+  /// 第几个候选、哪种 UA、下了多少字节、花了多久、pick 命中哪条分支，
+  /// 失败时还带 HTTP 状态、DNS 解析结果和 URLSession 错误码。
   private func traceResolve(
     source: String,
     candidate: Int,
     ua: String,
     bytes: Int,
     elapsedMs: Int,
-    pick: String
+    pick: String,
+    status: Int = 0,
+    dns: String = "",
+    error: String = ""
   ) {
     let uaKind = ua.contains("Mobile") || ua.contains("Android")
       ? "mobile"
       : "desktop"
-    PipTrace.log(
-      "play-resolve resolver-source=\(source) candidate=\(candidate) "
-        + "ua=\(uaKind) bytes=\(bytes) elapsedMs=\(elapsedMs) "
-        + "pick=\(pick) videoId=\(videoId)"
-    )
+    var line = "play-resolve resolver-source=\(source) candidate=\(candidate) "
+      + "ua=\(uaKind) bytes=\(bytes) elapsedMs=\(elapsedMs) "
+      + "pick=\(pick) videoId=\(videoId)"
+    if status != 0 {
+      line += " status=\(status)"
+    }
+    if !dns.isEmpty {
+      line += " dns=\(dns)"
+    }
+    if !error.isEmpty {
+      line += " error=\(error)"
+    }
+    PipTrace.log(line)
   }
 
   private func startWebView() {

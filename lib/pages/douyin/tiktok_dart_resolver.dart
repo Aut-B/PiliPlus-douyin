@@ -86,9 +86,16 @@ abstract final class TikTokDartResolver {
   }
 
   /// 解析一条 TikTok 视频页。同一 videoId 的并发请求会复用同一次抓取。
+  ///
+  /// [cookie] 由调用方传入（通常来自 `ShortVideoWeb.cookieHeader('tiktok.com')`），
+  /// 这里刻意**不** import `web.dart`——后者已经 import 了本文件，反过来会成环。
+  /// 带上会话 cookie 的意义：已登录的页面才会直接下发 `playAddr`，未登录时
+  /// TikTok 常回一个只有播放器壳、没有 playAddr 的页面（208 里
+  /// `bytes=163003 pick=none` 就是这种）。
   static Future<TikTokPageResult> resolve(
     String videoId, {
     bool force = false,
+    String cookie = '',
   }) {
     if (videoId.isEmpty) {
       return Future<TikTokPageResult>.value(
@@ -101,7 +108,7 @@ abstract final class TikTokDartResolver {
       final running = _inflight[videoId];
       if (running != null) return running;
     }
-    final task = _fetch(videoId);
+    final task = _fetch(videoId, cookie);
     _inflight[videoId] = task;
     return task.whenComplete(() {
       if (identical(_inflight[videoId], task)) {
@@ -147,7 +154,7 @@ abstract final class TikTokDartResolver {
     _cookieCache.remove(videoId);
   }
 
-  static Future<TikTokPageResult> _fetch(String videoId) async {
+  static Future<TikTokPageResult> _fetch(String videoId, String cookie) async {
     final platform = ShortVideoPlatform.tiktok;
     // 页面必须用移动 Safari UA 取：桌面 UA 拿到的是另一套（常常没有
     // playAddr），移动页才会下发 tt_chain_token 和 camelCase 直链。
@@ -172,6 +179,11 @@ abstract final class TikTokDartResolver {
         HttpHeaders.acceptHeader,
         'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       );
+      // 带会话 cookie：登录态页面才直接给 playAddr；空罐时 TikTok 会回一个
+      // 只有播放器壳的页面（`bytes` 有值但 `pick=none`），看起来像「取到了」。
+      if (cookie.isNotEmpty) {
+        request.headers.set(HttpHeaders.cookieHeader, cookie);
+      }
       final response = await request.close().timeout(
         const Duration(seconds: 12),
       );
@@ -236,6 +248,10 @@ abstract final class TikTokDartResolver {
         'pageBytes': pageBytes,
         'pageMs': ms,
         'cookieNames': names,
+        // 只记「带没带 / 多长」，绝不把 cookie 值写进日志。空罐取页时
+        // TikTok 会回一个不含 playAddr 的壳页（bytes 有值、pick 为空），
+        // 没有这个字段就分不清是「页面没给」还是「我们没带登录态」。
+        'sentCookieLen': cookie.length,
         'pick': resolved == null ? '' : 'camel',
         'playAddrHost': resolved == null
             ? ''
@@ -245,11 +261,11 @@ abstract final class TikTokDartResolver {
       });
       return page;
     } on TimeoutException {
-      return _failed(videoId, 'network', sw, pageBytes, status);
+      return _failed(videoId, 'network', sw, pageBytes, status, cookie.length);
     } on SocketException {
-      return _failed(videoId, 'network', sw, pageBytes, status);
+      return _failed(videoId, 'network', sw, pageBytes, status, cookie.length);
     } catch (_) {
-      return _failed(videoId, 'network', sw, pageBytes, status);
+      return _failed(videoId, 'network', sw, pageBytes, status, cookie.length);
     } finally {
       client.close(force: true);
     }
@@ -261,6 +277,7 @@ abstract final class TikTokDartResolver {
     Stopwatch sw,
     int pageBytes,
     int status,
+    int sentCookieLen,
   ) {
     final page = TikTokPageResult(
       pageBytes: pageBytes,
@@ -272,6 +289,7 @@ abstract final class TikTokDartResolver {
       'pageBytes': pageBytes,
       'pageMs': page.pageMs,
       'cookieNames': const <String>[],
+      'sentCookieLen': sentCookieLen,
       'pick': '',
       'playAddrHost': '',
       'reason': reason,

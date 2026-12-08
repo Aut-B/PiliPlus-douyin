@@ -1051,7 +1051,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       if (media == null || media.url.isEmpty) {
         openError = 'no-media';
         _openMediaMissing = true;
-        setState(() => _error = '解析不出播放地址');
+        // 失败文案必须分平台、分原因。TikTok 的签名直链是「回视频页重新签」
+        // 拿到的，解析不出来只有两种：网页取不到（网络/出口被拒），或这条
+        // 从来没在 TikTok 侧真正打开过（非规范 id / 已删除 / 地区限制）。
+        // 统一报「解析不出播放地址」等于把这两类混成一句，用户没法自救。
+        setState(() => _error = _resolveFailureText(entry));
         // 177: 自动连播/列表循环/随机到这一条解析不出地址时，不能就地停住——
         // 那正是「播到列表某条就停了、不再循环」的真因。按当前模式继续跳下一条，
         // 由 _skipToNext 的连续失败上限兜底（连坏 N 条才停并给提示）。
@@ -2909,6 +2913,46 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
           );
     if (!mounted) return null;
     return resolveQueueEntry(entry, cookie: cookie);
+  }
+
+  /// 解析失败时给用户看的文案。
+  ///
+  /// 抖音 / TikTok 的失败原因差得很远，必须分开说，否则用户只会看到一句
+  /// 「解析不出播放地址」，既不知道是自己网络的问题，还是这条内容本身取不到。
+  ///
+  /// 依据是 `ShortVideoWeb.lastPlayUrlError`（解析链路最后落下的原因）：
+  /// - `network` / `no-native-channel`：连页面都取不到（超时、DNS、出口被拒）
+  /// - `login` / `blocked`：站点要求登录或判了风控
+  /// - `notfound` / `empty`：页面能取到，但里面没有可播地址
+  ///
+  /// TikTok 额外一句：它的签名直链只能回视频页现签，取不到页面就必然失败，
+  /// 这时先去官方 App / 网页把这条打开一次，能让页面侧认下这条内容。
+  String _resolveFailureText(QueueEntry entry) {
+    final platform = ShortVideoPlatform.fromId(entry.short?.platform ?? '');
+    final reason = ShortVideoWeb.lastPlayUrlError;
+    if (platform == ShortVideoPlatform.tiktok) {
+      switch (reason) {
+        case 'network':
+        case 'no-native-channel':
+          return '取不到 TikTok 视频页（网络或出口被拒），这条播不了';
+        case 'login':
+          return 'TikTok 需要登录后才能解析这条，请先在网页登录';
+        case 'blocked':
+          return 'TikTok 判定这次请求异常，稍后再试或换网络';
+        default:
+          return '这条 TikTok 取不到播放地址，需先在 TikTok 官方 App/网页打开过它';
+      }
+    }
+    switch (reason) {
+      case 'network':
+        return '取不到抖音视频页，检查网络后重试';
+      case 'login':
+        return '抖音需要登录后才能解析这条';
+      case 'blocked':
+        return '抖音判定这次请求异常，稍后再试';
+      default:
+        return '解析不出播放地址';
+    }
   }
 
   /// 算下一条要预热谁的 key，与播完自动下一项走同一套 [_nextIndex]。

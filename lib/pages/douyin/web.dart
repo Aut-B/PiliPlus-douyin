@@ -490,14 +490,23 @@ abstract final class ShortVideoWeb {
   ///
   /// 只作为原生通道不可用（MissingPluginException）或原生返回空时的兜底；
   /// iOS 原生成功时不会走到这里。
+  ///
+  /// 会先取一次 `tiktok.com` 的会话 cookie 再取页：208（iPad14,5）里
+  /// `pageBytes=163003` 却 `pick=none`，就是空罐拿到播放器壳页的结果。
+  /// cookie 以纯字符串传进 resolver，避免本文件与 resolver 互相 import 成环。
   static Future<ShortVideoResolved?> _resolveTiktokViaDart({
     required String videoId,
     required String cacheKey,
     required bool force,
   }) async {
+    var cookie = '';
+    try {
+      cookie = await cookieHeader(ShortVideoPlatform.tiktok.cookieDomainNeedle);
+    } catch (_) {}
     final page = await TikTokDartResolver.resolve(
       videoId,
       force: force,
+      cookie: cookie,
     );
     final resolved = page.resolved;
     if (resolved == null || resolved.url.isEmpty) {

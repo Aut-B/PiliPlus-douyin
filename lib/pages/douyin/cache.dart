@@ -491,9 +491,24 @@ abstract final class ShortVideoMediaCache {
   }) async {
     // 缓存要的是「此刻还能下的地址」，直接强制抓一次视频页，别复用播放
     // 侧那 20 分钟缓存里可能已经过期的签名直链。
+    //
+    // 取页要带会话 cookie：空罐时 TikTok 回的是只有播放器壳的页面
+    // （208 iPad `bytes=163003 pick=none`），抓了也拿不到 playAddr。
+    // 安卓没有原生通道，cookieHeader 会抛 MissingPluginException，忽略即可，
+    // 仍然靠页面自己下发 tt_chain_token。
+    var pageCookie = cookie;
+    if (video.videoId.isNotEmpty) {
+      try {
+        pageCookie = await ShortVideoWeb.cookieHeader('tiktok.com');
+      } catch (_) {}
+    }
     final page = video.videoId.isEmpty
         ? null
-        : await TikTokDartResolver.resolve(video.videoId, force: true);
+        : await TikTokDartResolver.resolve(
+            video.videoId,
+            force: true,
+            cookie: pageCookie,
+          );
     // 页面已经抓过一次，这里只合并缓存里的 cookie，不再发请求。
     final effectiveCookie = video.videoId.isEmpty
         ? cookie
