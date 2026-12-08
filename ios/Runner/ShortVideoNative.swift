@@ -2519,17 +2519,45 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       if token.contains("playwm") {
         token = token.replacingOccurrences(of: "playwm", with: "play")
       }
-      if token.contains("mime_type=video_mp4") { return token }
+      // 真 CDN 优先：`/video/tos/` 和 `mime_type=video_mp4` 是签过名的媒体地址。
+      // `aweme/v1/play/` 只是长期接口（TikTok 四个域名实测全 400），能命中也不能
+      // 盖过真 CDN —— 否则会拿到一条永远播不了、却看着「解析成功」的地址。
+      if token.contains("/video/tos/") || token.contains("mime_type=video_mp4") {
+        return token
+      }
       if fallback == nil { fallback = token }
     }
     return fallback
   }
 
   private static func isPlayable(_ token: String) -> Bool {
-    return token.contains("/video/tos/")
+    let looksMedia = token.contains("/video/tos/")
       || token.contains("aweme/v1/play/")
       || token.contains("douyinvod")
       || token.contains("mime_type=video_mp4")
+    if !looksMedia { return false }
+    // 页面地址不是媒体地址。
+    //
+    // 2026-12-08 诊断实证（build 207 / iPad14,5）：`pick=cdn` 把一条
+    // **www.tiktok.com 的网页 URL** 当成直链交了出去 —— 页面 HTML 里只要
+    // 出现 `aweme/v1/play/` 或 `mime_type=video_mp4` 字样（播放器初始化参数、
+    // 埋点、预连接都带），全量扫描就会命中它。结果 mpv 打开的是 HTML，
+    // 零字节、`positionMs` 恒 0、`expiresIn=-1`（没有签名过期参数），
+    // 表现成「解析成功但播不了」，把真正的失败掩盖掉了。
+    //
+    // 判据：站点自己的**页面**主机 + 不是 `aweme/v1/play/` 播放接口 → 不是媒体。
+    // 注意不能按域名后缀一刀切：TikTok 真实 CDN 就是 `v16-webapp-prime.us.tiktok.com`，
+    // 抖音真实播放接口就是 `www.iesdouyin.com/aweme/v1/play/`，两者都必须放行。
+    if let url = URL(string: token), let host = url.host?.lowercased() {
+      let pageHosts: Set<String> = [
+        "www.tiktok.com", "m.tiktok.com",
+        "www.douyin.com", "m.douyin.com", "www.iesdouyin.com",
+      ]
+      if pageHosts.contains(host), !url.path.contains("aweme/v1/play") {
+        return false
+      }
+    }
+    return true
   }
 
   /// `play_addr.uri` 是官方播放接口的参数，直链都拿不到时用它兜底。

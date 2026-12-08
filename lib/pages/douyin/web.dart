@@ -383,6 +383,21 @@ abstract final class ShortVideoWeb {
         // 兼容旧原生只返回 URL 的情况。
         resolved = ShortVideoResolved(url: raw);
       }
+      // 原生给的地址也要过一道媒体校验：2026-12-08 实证（build 207 / iPad14,5）
+      // 原生 `pickAnyCDN` 把一条 `www.tiktok.com` 的网页地址当成直链返回
+      // （`pick=cdn`），Dart 侧照单全收交给 mpv → 打开的是 HTML，零字节、
+      // `positionMs` 恒 0、`expiresIn=-1`，表现成「解析成功但播不了」。
+      // 命中就当作没解析出来，走下面的兜底（长期接口 / 带 cookie 的网页）。
+      if (resolved != null && resolved.url.isNotEmpty && !_isMediaAddress(resolved.url)) {
+        DiagProbe.event('resolve-reject-page-url', <String, Object?>{
+          'platform': platformId,
+          'videoId': videoId,
+          'host': Uri.tryParse(resolved.url)?.host ?? '',
+          'path': Uri.tryParse(resolved.url)?.path ?? '',
+        });
+        resolved = null;
+        if (reason.isEmpty) reason = 'empty';
+      }
       if (resolved == null || resolved.url.isEmpty) {
         var failure = _playReason(reason);
         // 登录态 / 风控失败：先让网页把会话续一次，再解析一次。
@@ -636,10 +651,36 @@ abstract final class ShortVideoWeb {
       final m = re.firstMatch(text);
       if (m != null) {
         final url = m.group(1);
-        if (url != null && url.startsWith('http')) return url;
+        if (url == null || !url.startsWith('http')) continue;
+        // 页面主机不是媒体主机。2026-12-08 实证：原生 `pickAnyCDN` 全量扫页面
+        // 文本，把一条 `www.tiktok.com/...` 的网页地址当成直链交出去，mpv 打开
+        // 的是 HTML（零字节、positionMs 恒 0），表现成「解析成功但播不了」。
+        // 这里同样拦一道：站点自己的页面域名、且不是 `aweme/v1/play/` → 丢弃。
+        // 注意不能按域名后缀一刀切：TikTok 真 CDN 是
+        // `v16-webapp-prime.us.tiktok.com`，抖音真接口是
+        // `www.iesdouyin.com/aweme/v1/play/`，两者都必须放行。
+        if (!_isMediaAddress(url)) continue;
+        return url;
       }
     }
     return null;
+  }
+
+  /// 站点页面主机（非媒体），命中且不是播放接口即判为非媒体地址。
+  static const Set<String> _pageHosts = <String>{
+    'www.tiktok.com',
+    'm.tiktok.com',
+    'www.douyin.com',
+    'm.douyin.com',
+    'www.iesdouyin.com',
+  };
+
+  static bool _isMediaAddress(String url) {
+    final uri = Uri.tryParse(url);
+    final host = uri?.host.toLowerCase() ?? '';
+    if (host.isEmpty) return false;
+    if (!_pageHosts.contains(host)) return true;
+    return uri!.path.contains('aweme/v1/play');
   }
 
   static String _playReason(String reason) {
