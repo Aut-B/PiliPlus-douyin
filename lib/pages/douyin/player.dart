@@ -2753,10 +2753,37 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         'reason': reason,
         'resumeMs': resumeMs,
       });
+      // 首帧始终拿不到时，必须丢掉这条的直链缓存再重解析。
+      //
+      // 209（iPad14,5 / iPadOS 27.2）诊断实证：播放的
+      // `7700710088545275144` 走 `fresh-direct expiresIn=82092`（还剩 23 小时，
+      // 签名没过期），但 CDN 回 0 字节、`copyPixelBuffer nil`、`positionMs`
+      // 恒 0，连自愈 3 次全废。原因就在这行 —— `_open` 内部走
+      // `_resolveMedia(entry, uncached: false)`，命中 20 分钟 `_playUrlCache`，
+      // 三次重建拿回的是**同一条放不出来的地址**，等于把同一个坏输入重试三遍。
+      //
+      // 只在 `reason == 'no-first-frame'` 时清：`proactive-rebuild`（连播 30 条
+      // 后主动换实例）和 PiP 卡死重建是「换实例就能好」的场景，那条地址是好的，
+      // 清缓存会让 6S 白跑一次网络解析（它本来冷解析就要十几秒）。
+      if (reason == 'no-first-frame') {
+        final entry = index >= 0 && index < _queue.length
+            ? _queue[index]
+            : null;
+        final short = entry?.short;
+        if (entry != null && short != null) {
+          ShortVideoWeb.clearPlayUrlCache(short);
+          DiagProbe.event('auto-recover-drop-url', <String, Object?>{
+            'index': index,
+            'reason': reason,
+            'key': entry.key,
+          });
+        }
+      }
       await _open(
         index,
         source: openSource,
         force: true,
+        uncachedResolve: reason == 'no-first-frame',
         resumeFromMs: resumeMs,
       );
       return true;
