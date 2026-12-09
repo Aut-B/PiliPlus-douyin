@@ -352,6 +352,14 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   /// 因为每次重试都要开一次离屏网页，6S 上很贵。
   final Map<String, int> _metaMisses = <String, int>{};
 
+  /// 每条被尝试补元数据的次数，只用于排队优先级。
+  ///
+  /// 以前每轮按 `updatedAt` 倒序取 8 条，坏条目解析失败也不退场，
+  /// 于是它们一直占着这 8 个名额，越老的条目越排不上——2026-12-09 用户
+  /// 那批旧空壳「一直没被修」的直接原因。现在排序是
+  /// 「没试过的先补 → 试得少的先补 → 更新时间新的先补」。
+  final Map<String, int> _metaAttempts = <String, int>{};
+
   /// 补元数据失败后的冷却时间。进收藏页时顺带重试一轮，不用用户手动删。
   static const int _metaMissRetryAfterMs = 10 * 60 * 1000;
 
@@ -401,7 +409,15 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     final targets = _videos
         .where((e) => _needsMeta(e) && !_metaMissCooling(e.key))
         .toList(growable: false)
-      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      ..sort((a, b) {
+        // 没试过的先补；都试过就按次数少的先补；再按更新时间倒序。
+        // 坏的条目因此会自己退到队尾，不会永久占住 [_metaBackfillLimit]。
+        final byTry = (_metaAttempts[a.key] ?? 0).compareTo(
+          _metaAttempts[b.key] ?? 0,
+        );
+        if (byTry != 0) return byTry;
+        return b.updatedAt.compareTo(a.updatedAt);
+      });
     for (final target in targets.take(_metaBackfillLimit)) {
       if (!mounted) return;
       final key = target.key;
@@ -409,6 +425,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       // 补元数据走两条 id：detailId 是 aweme / item id，iOS 原生详情页认它；
       // videoId 是 play_addr.uri，Android 的 Dart 兜底拼 aweme/v1/play 认它。
       // 两个都传，原生优先用 detailId，兜底仍用 videoId，互不顶替。
+      _metaAttempts.update(key, (v) => v + 1, ifAbsent: () => 1);
       final resolved = await ShortVideoWeb.resolvePlayUrl(
         platformId: target.platform,
         videoId: target.resolveId,
@@ -417,16 +434,29 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         force: true,
       );
       if (!mounted) return;
-      if (resolved == null) continue;
+      if (resolved == null) {
+        // 解析失败也要落冷却与原因。以前这里直接 continue：既不记冷却，
+        // 也不记原因——于是这一条每轮都重开一次离屏网页，而且永远排在最前
+        // 把 8 个名额吃光，真正能补的条目一直轮不到。
+        _metaMisses[key] = DateTime.now().millisecondsSinceEpoch;
+        DiagProbe.event('backfill-miss', <String, Object?>{
+          'key': key,
+          'platform': target.platform,
+          'attempts': _metaAttempts[key],
+          'reason': ShortVideoWeb.lastPlayUrlError,
+        });
+        continue;
+      }
       final index = _videos.indexWhere((e) => e.key == key);
       if (index < 0) continue;
       final current = _videos[index];
       final title = resolved.title.trim();
       final author = resolved.author.trim();
       final durationMs = resolved.durationMs;
-      // 封面不写：原生 resolve 的 cover 可能来自 `origin_cover` / `dynamic_cover`
-      // 回退，是原图和动图，按「绝不存原图」一律不落库。封面只由同步链路从
-      // 详情响应的 `video.cover` 取（`fillKeys` 那条）。
+      // 封面现在敢写了：原生侧已经改成只返回 `video.cover`（缩略图），
+      // 不再回退 `origin_cover` / `dynamic_cover`（原图和动图）。
+      // 出处由原生保证，Dart 这边只做格式校验，不猜。
+      final cover = ShortVideo.thumbnailCover(resolved.cover);
       final desc = title.isEmpty || title == current.desc ? null : title;
       final by = author.isEmpty || author == current.author ? null : author;
       final ms = durationMs > 0 && durationMs != current.durationMs
@@ -439,17 +469,20 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         _metaMisses[key] = DateTime.now().millisecondsSinceEpoch;
         // 元数据一个都没补到，但解析这次确实拿到了一条新地址 ——
         // 旧条目的 playUrl 很可能就是坏的（`aweme/v1/play/` 空响应那类），
-        // 一并换掉，别让它继续播黑屏。
-        if (resolved.url.isNotEmpty && resolved.url != current.playUrl) {
+        // 一并换掉，别让它继续播黑屏。封面同理：拿到就存。
+        if ((resolved.url.isNotEmpty && resolved.url != current.playUrl) ||
+            (cover.isNotEmpty && cover != current.cover)) {
           final replaced = current.copyWith(
-            playUrl: resolved.url,
+            playUrl: resolved.url.isNotEmpty ? resolved.url : null,
             playExpiresAt: resolved.expiresAt,
+            cover: cover.isEmpty ? null : cover,
           );
           setState(() => _videos[index] = replaced);
           ShortVideoRepo.save(platform, _videos);
           DiagProbe.event('backfill-replace-url', <String, Object?>{
             'key': key,
             'host': Uri.tryParse(resolved.url)?.host ?? '',
+            'coverUpdated': cover.isNotEmpty && cover != current.cover,
           });
         }
         continue;
@@ -458,6 +491,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         desc: desc,
         author: by,
         durationMs: ms,
+        cover: cover.isEmpty ? null : cover,
         // 地址一起换：解析成功说明这次真的拿到了可播地址，
         // 旧条目里那条坏的（空响应/过期）留着只会继续黑屏。
         playUrl: resolved.url.isNotEmpty ? resolved.url : null,
@@ -466,6 +500,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       setState(() => _videos[index] = updated);
       ShortVideoRepo.save(platform, _videos);
       _metaMisses.remove(key);
+      _metaAttempts.remove(key);
     }
   }
 
@@ -2314,6 +2349,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                                               ),
                                         ),
                                       ),
+                                      if (video.metaMissing) ...[
+                                        const SizedBox(width: 8),
+                                        _unresolvedBadge(theme),
+                                      ],
                                       if (_cachedKeys.contains(video.key)) ...[
                                         const SizedBox(width: 8),
                                         _cachedBadge(theme),
@@ -2542,6 +2581,41 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  /// 列表卡片底行的「未解析」徽标：标题/作者/地址任一项缺失或即将过期。
+  ///
+  /// 2026-12-09 用户截图里那批抖音空壳（有标题、作者「未知作者」、时长 0:00、
+  /// 无封面）在列表上和正常条目长得一样，只能点进去才知道播不了。
+  /// 标出来之后：看一眼就知道哪条还没解析好，点它才会去解析。
+  Widget _unresolvedBadge(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+      decoration: BoxDecoration(
+        color: scheme.error.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.error_outline_rounded,
+            size: 11,
+            color: scheme.error,
+          ),
+          const SizedBox(width: 2),
+          Text(
+            '未解析',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: scheme.error,
+              fontWeight: FontWeight.w600,
+              height: 1.2,
+            ),
+          ),
+        ],
       ),
     );
   }

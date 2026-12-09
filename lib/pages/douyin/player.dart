@@ -1063,7 +1063,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         final autoFlow = source != 'initial' &&
             source != 'playlist-select' &&
             source != 'previous' &&
-            source != 'next';
+            source != 'next' &&
+            // 「重试解析」是用户手动点的：失败要停在报错，不能静默跳下一条。
+            source != 'retry';
         if (autoFlow) {
           DiagProbe.event('open-no-media-skip', <String, Object?>{
             'index': target,
@@ -4824,6 +4826,29 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     });
   }
 
+  /// 「重试解析」：清掉这一条的直链缓存，再走一次完整解析（原生 → 兜底）。
+  ///
+  /// 只清缓存不做完整解析是不够的：`_playUrlCache` 里那条地址在 20 分钟内
+  /// 会原样返回，重试等于白点。所以先 [ShortVideoWeb.clearPlayUrlCache]，
+  /// 再 `uncachedResolve: true` 绕过预取结果。
+  Future<void> _retryResolve() async {
+    final entry = (_index >= 0 && _index < _queue.length)
+        ? _queue[_index]
+        : null;
+    final video = entry?.short;
+    final hadUrl = video?.playUrl.isNotEmpty ?? false;
+    if (video != null) {
+      ShortVideoWeb.clearPlayUrlCache(video);
+    }
+    DiagProbe.event('retry-resolve', <String, Object?>{
+      'index': _index,
+      'key': entry?.key ?? '',
+      'hadUrl': hadUrl,
+    });
+    if (mounted) setState(() => _error = null);
+    await _open(_index, source: 'retry', uncachedResolve: true);
+  }
+
   Widget _video() {
     if (_error != null) {
       return Center(
@@ -4839,8 +4864,11 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
               ),
               const SizedBox(height: 12),
               TextButton(
-                onPressed: () => _open(_index, source: 'next'),
-                child: const Text('重试'),
+                // 以前这个按钮调 `_open(source: 'next')`：既不清 20 分钟的
+                // 直链缓存（原样拿回同一条坏地址），又被当成自动流——
+                // 失败会静默跳到下一条，用户看到的是「点了重试，播的变别的」。
+                onPressed: () => unawaited(_retryResolve()),
+                child: const Text('重试解析'),
               ),
               TextButton(
                 onPressed: () => unawaited(_next(source: 'next')),

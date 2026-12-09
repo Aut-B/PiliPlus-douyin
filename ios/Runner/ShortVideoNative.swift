@@ -2659,12 +2659,14 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       meta.author = string(item["author"]) ?? string(item["authorName"]) ?? ""
     }
     guard let video = item["video"] as? [String: Any] else { return meta }
-    meta.cover = firstURL(video["cover"])
-      ?? firstURL(video["origin_cover"])
-      ?? firstURL(video["originCover"])
-      ?? firstURL(video["dynamic_cover"])
-      ?? firstURL(video["dynamicCover"])
-      ?? ""
+    // 只返回 `video.cover`（平台生成好的缩略图）。
+    //
+    // 以前这里依次回退 `origin_cover` / `dynamic_cover`：那张是原图和动图，
+    // Dart 侧看 URL 分不出出处（同一 CDN、同一种变换串），于是「补封面」
+    // 链路干脆整条不落库，用户看到的就是「一条都没封面」（2026-12-09 报的）。
+    // 现在把回退砍在原生这一侧：只给缩略图，Dart 拿到就敢存，
+    // 6S 磁盘也不用替原图买单。
+    meta.cover = firstURL(video["cover"]) ?? ""
     let duration = int(video["duration"]) ?? int(video["durationMs"]) ?? 0
     // 抖音的 duration 是毫秒，TikTok 是秒。
     meta.durationMs = platform == "tiktok" ? duration * 1000 : duration

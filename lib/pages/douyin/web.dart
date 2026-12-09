@@ -404,6 +404,38 @@ abstract final class ShortVideoWeb {
         resolved = null;
         if (reason.isEmpty) reason = 'empty';
       }
+      // 原生返回也可能是「有地址、元数据全空」的空壳。
+      //
+      // 2026-12-09 用户截图：抖音收藏里几条条目有真标题，但作者空、时长
+      // 显示 0:00、没有封面，点开是黑屏。这类条目地址本身也多半是空的：
+      // 抖音长期接口 `aweme/v1/play/?video_id=` 对无效 id 回 **200 + 0 字节**，
+      // 而这里的原生路径以前只被 `_isMediaAddress`（拒 HTML 页面地址）挡一道，
+      // 零字节照样通过——那道校验以前只写在 Dart 兜底里（[_probePlayable]），
+      // 原生成功返回这一条漏了。
+      //
+      // 只在「元数据明显不全」时探测：完整解析一定带标题 + 作者 + 时长，
+      // 那类不做探测，免得每次起播/预取都多一次网络往返（6S 上很值钱）。
+      if (resolved != null &&
+          resolved.url.isNotEmpty &&
+          (resolved.title.trim().isEmpty ||
+              resolved.author.trim().isEmpty ||
+              resolved.durationMs <= 0)) {
+        final ok = await _probePlayable(
+          resolved.url,
+          userAgent,
+          platform?.referer ?? '',
+        );
+        if (!ok) {
+          DiagProbe.event('resolve-reject-empty-media', <String, Object?>{
+            'platform': platformId,
+            'videoId': videoId,
+            'host': Uri.tryParse(resolved.url)?.host ?? '',
+            'durationMs': resolved.durationMs,
+          });
+          resolved = null;
+          if (reason.isEmpty) reason = 'empty';
+        }
+      }
       if (resolved == null || resolved.url.isEmpty) {
         var failure = _playReason(reason);
         // 登录态 / 风控失败：先让网页把会话续一次，再解析一次。

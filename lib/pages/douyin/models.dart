@@ -328,6 +328,25 @@ class ShortVideo {
     return videoId.isNotEmpty ? videoId : id;
   }
 
+  /// 这条是否还「没解析完整」，列表据此标「未解析」。
+  ///
+  /// 以前只有点进去、等播放页报错才知道这条是坏的：列表上除了一行
+  /// 「未知作者 / 0:00 / 空封面」和正常条目长得一样（2026-12-09 截图）。
+  /// 判据取三条里任一成立：
+  /// - 标题空或还是占位文案；
+  /// - 作者空（早期解析器只带回了标题）；
+  /// - 地址空，或者离过期不到 5 分钟（解析完到真正起播还要走 setDataSource）。
+  ///
+  /// 只用于「标记 + 优先级」，不直接决定能不能播：真正的判定在播放链路。
+  bool get metaMissing =>
+      desc.trim().isEmpty ||
+      desc.trim() == '分享链接添加的视频' ||
+      author.trim().isEmpty ||
+      playUrl.isEmpty ||
+      (playExpiresAt > 0 &&
+          playExpiresAt - DateTime.now().millisecondsSinceEpoch <
+              5 * 60 * 1000);
+
   String get title => desc.trim().isEmpty ? '短视频' : desc.trim();
 
   /// 只保留能当缩略图用的封面地址。
