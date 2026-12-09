@@ -330,7 +330,13 @@ abstract final class ShortVideoWeb {
       return null;
     }
     final platform = ShortVideoPlatform.fromId(platformId);
-    final cacheKey = '$platformId:${videoId.isNotEmpty ? videoId : nativeId}';
+    // 缓存键优先用条目 id（`nativeId` = aweme / item id），不用 `videoId`。
+    //
+    // `videoId` 在抖音上是 `play_addr.uri`、在 TikTok 历史上还错取过
+    // `video.id`，两者都不是条目的唯一身份。2026-12-09 用户实测「点 A 播成 B」：
+    // 一旦 `videoId` 与条目对不上，键就塌成同一个槽，谁先解析成功别的条目
+    // 就读谁的地址。条目 id 才是唯一身份，键必须钉在它上面。
+    final cacheKey = '$platformId:$nativeId';
     final at = _playUrlAt[cacheKey];
     if (!force &&
         at != null &&

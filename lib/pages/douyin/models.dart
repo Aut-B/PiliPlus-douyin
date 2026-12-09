@@ -308,6 +308,26 @@ class ShortVideo {
   /// 跨 App 的唯一键（不同平台的数字 id 会撞）。
   String get key => '$platform:$id';
 
+  /// 解析播放地址时该用的 id。
+  ///
+  /// TikTok 必须用条目 id（`aweme_id` / item id，存在 [id] 里）：详情页
+  /// `/@i/video/<id>`、长期接口 `aweme/v1/play/?video_id=`、以及
+  /// `ShortVideoWeb._playUrlCache` 的键都认它。
+  ///
+  /// [videoId] 在 TikTok 上曾经取的是 `video.id`（视频文件 id），与条目 id
+  /// 不是一回事，于是缓存键全部错位、互相串台。2026-12-09 用户实测
+  /// （iPad build 212）：收藏里大部分 TikTok 条目播出来是别的视频，
+  /// 诊断里条目声明 durationMs=44000 而 mpv 实际打开 36870ms。
+  ///
+  /// 历史数据里那些错的 `videoId` 已经落库，不能指望它自己变对——所以这里
+  /// 以 [id] 为准，老条目也能被正确解析。
+  ///
+  /// 抖音保持原样：[videoId] 存的是 `play_addr.uri`，长期接口认它。
+  String get resolveId {
+    if (platform == 'tiktok') return id.isNotEmpty ? id : videoId;
+    return videoId.isNotEmpty ? videoId : id;
+  }
+
   String get title => desc.trim().isEmpty ? '短视频' : desc.trim();
 
   /// 只保留能当缩略图用的封面地址。
@@ -663,7 +683,21 @@ abstract final class ShortVideoParser {
             '';
       case ShortVideoPlatform.tiktok:
         playUrl = _tiktokPlayUrl(videoMap);
-        videoId = _string(videoMap['id']) ?? _string(videoMap['videoID']) ?? '';
+        // TikTok 的 `video.id` 是视频文件 id，**不是**条目 id（aweme_id / item id）。
+        // 解析详情页、拼长期接口、做缓存键都必须用条目 id。
+        //
+        // 2026-12-09 用户实测（iPad build 212）：收藏里大部分 TikTok 条目播出来
+        // 是别的视频。真机诊断里条目声明 durationMs=44000，mpv 实际打开 36870ms；
+        // `stream-choice` 在 open-start 后 34ms 就返回（真实解析要 3980ms），
+        // 说明命中的是缓存、这条压根没解析过。根因就是这里取错层级：
+        // videoId 拿的是 `video.id`，与条目 id 对不上，于是
+        // `ShortVideoWeb._playUrlCache` 的 key 塌成同一个槽，谁先解析成功
+        // 其他条目就读到谁的地址。
+        //
+        // 现在以条目 id 为准（它就是 aweme_id），`video.id` 只作兜底。
+        videoId = id.isNotEmpty
+            ? id
+            : (_string(videoMap['id']) ?? _string(videoMap['videoID']) ?? '');
         // TikTok 的 duration 是秒。
         durationMs = (_int(videoMap['duration']) ?? 0) * 1000;
         cover =

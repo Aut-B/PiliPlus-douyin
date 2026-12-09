@@ -380,7 +380,7 @@ abstract final class ShortVideoMediaCache {
       if (video.videoId.isNotEmpty && !skipNativeRelink) {
         final fresh = await ShortVideoWeb.resolvePlayUrl(
           platformId: video.platform,
-          videoId: video.videoId,
+          videoId: video.resolveId,
           userAgent: userAgent,
         );
         if (fresh != null) {

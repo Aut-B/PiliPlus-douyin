@@ -411,7 +411,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       // 两个都传，原生优先用 detailId，兜底仍用 videoId，互不顶替。
       final resolved = await ShortVideoWeb.resolvePlayUrl(
         platformId: target.platform,
-        videoId: target.videoId,
+        videoId: target.resolveId,
         detailId: target.id,
         userAgent: platform.mobileUserAgent,
         force: true,

@@ -310,7 +310,7 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   if (platform == ShortVideoPlatform.tiktok && video.videoId.isNotEmpty) {
     final resolved = await ShortVideoWeb.resolvePlayUrl(
       platformId: platform.id,
-      videoId: video.videoId,
+      videoId: video.resolveId,
       userAgent: platform.userAgent,
     );
     if (resolved != null) {
@@ -405,7 +405,7 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   if (video.videoId.isNotEmpty) {
     final resolved = await ShortVideoWeb.resolvePlayUrl(
       platformId: platform.id,
-      videoId: video.videoId,
+      videoId: video.resolveId,
       userAgent: platform.userAgent,
     );
     if (resolved != null && resolved.url.isNotEmpty) {
