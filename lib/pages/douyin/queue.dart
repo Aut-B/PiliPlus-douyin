@@ -243,9 +243,10 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   // 安卓上 `ShortVideoWeb.cookieHeader` 走原生通道会抛 MissingPluginException，
   // 调用方拿到空串；而 TikTok 的 CDN 只认页面下发的 `tt_chain_token`。
   // 这里用纯 Dart 解析器缓存把 cookie 补齐（iOS 原生 cookie 正常时不做额外请求）。
-  if (platform == ShortVideoPlatform.tiktok && video.videoId.isNotEmpty) {
+  if (platform == ShortVideoPlatform.tiktok &&
+      video.resolveId.isNotEmpty) {
     cookie = await TikTokDartResolver.ensureCookie(
-      video.videoId,
+      video.resolveId,
       existing: cookie,
       allowFetch: Platform.isAndroid,
     );
@@ -307,7 +308,8 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   }
   // TikTok 的 tiktokv.com「长期地址」实测全返回 HTTP 400，签到直链又必然
   // 过期。唯一可靠的路子是回视频页重新解析一条，20 分钟内复用。
-  if (platform == ShortVideoPlatform.tiktok && video.videoId.isNotEmpty) {
+  if (platform == ShortVideoPlatform.tiktok &&
+      video.resolveId.isNotEmpty) {
     final resolved = await ShortVideoWeb.resolvePlayUrl(
       platformId: platform.id,
       videoId: video.resolveId,
@@ -402,7 +404,7 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   // `iesdouyin` 那条老接口也不一定还给。这时候回视频页重新解析一条
   // —— 以前只给 TikTok 做这一步，抖音同步过来的条目就只剩「必须先缓存」
   // 一条路。解析出来直接流式播，不落盘；真解析不出来才需要缓存。
-  if (video.videoId.isNotEmpty) {
+  if (video.resolveId.isNotEmpty) {
     final resolved = await ShortVideoWeb.resolvePlayUrl(
       platformId: platform.id,
       videoId: video.resolveId,
@@ -513,25 +515,22 @@ String stableQualityForCurrentDevice() =>
 /// 老播放接口，多个域名各试一次（TikTok 单域名经常整片 403）。
 List<String> stableUrls(ShortVideo video, {String? quality}) {
   if (video.videoId.isEmpty) return const [];
+  // TikTok 一律不走这条长期接口。
+  //
+  // 两个原因叠在一起，而且都指向「会播成别的视频」：
+  // 1. 它拼的 `?video_id=` 用的是 `videoId`——TikTok 上这个字段历史上存的是
+  //    `video.id`（视频文件 id），不是条目 id；存量条目里还有被旧 bug 写串的。
+  // 2. 这个接口对「有效但属于别人」的 id 也回真流，[_probe] 探活能过，
+  //    于是被判成「可播」交给播放器——用户看到的就是点 A 播 B。
+  //
+  // 实测 tiktokv 这批域名长期回 400，本来就是死路；停用它不会更糟，
+  // TikTok 只剩「详情页按条目 id 重解析 + 本地缓存文件」两条干净的路。
+  if (video.platform == 'tiktok') return const [];
   final encoded = Uri.encodeComponent(video.videoId);
-  final hosts = video.platform == 'tiktok'
-      ? const <String>[
-          // TikTok 以前这里是空列表（注释写「浏览器 UA 裸请求一律 HTTP 400」），
-          // 等于 TikTok 只剩「开离屏网页重新解析」一条路。那条路一旦被风控或
-          // 页面改版挡住，就完全没有兜底——用户看到的就是「怎么都不播」。
-          //
-          // 这几个 tiktokv 长期接口现在带 App UA 探测（见 _probeStable），
-          // 通了就能拿到一个 302 到新鲜 CDN 的地址，不依赖网页会话。
-          // 探测失败也只是回到今天的行为，不会更糟。
-          'https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/play/',
-          'https://api19-normal-c-useast1a.tiktokv.com/aweme/v1/play/',
-          'https://api22-normal-c-useast1a.tiktokv.com/aweme/v1/play/',
-          'https://api-h2.tiktokv.com/aweme/v1/play/',
-        ]
-      : const [
-          'https://www.iesdouyin.com/aweme/v1/play/',
-          'https://aweme.snssdk.com/aweme/v1/play/',
-        ];
+  final hosts = const [
+    'https://www.iesdouyin.com/aweme/v1/play/',
+    'https://aweme.snssdk.com/aweme/v1/play/',
+  ];
   final q = (quality == null || quality.isEmpty)
       ? ''
       : '&ratio=$quality';

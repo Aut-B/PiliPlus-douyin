@@ -293,16 +293,16 @@ class ShortVideo {
   /// 现在由调用方按设备能力给：6S 这类低内存机继续 720p（省流量、解码压力小），
   /// 其它机型给 1080p。不传则不带 ratio，让服务端按原始清晰度返回。
   String? stableUrl({String? quality}) {
+    // TikTok 不给长期地址：见 queue.dart `stableUrls` 的注释——
+    // 这条接口对「属于别人的有效 id」也回真流，探活能过，会播成别的视频。
+    if (platform == 'tiktok') return null;
     if (videoId.isEmpty) return null;
     final encoded = Uri.encodeComponent(videoId);
     final ratio = (quality == null || quality.isEmpty)
         ? ''
         : '&ratio=$quality';
-    return platform == 'tiktok'
-        ? 'https://api16-normal-c-useast1a.tiktokv.com/aweme/v1/play/'
-              '?video_id=$encoded$ratio&line=0'
-        : 'https://www.iesdouyin.com/aweme/v1/play/'
-              '?video_id=$encoded$ratio&line=0';
+    return 'https://www.iesdouyin.com/aweme/v1/play/'
+        '?video_id=$encoded$ratio&line=0';
   }
 
   /// 跨 App 的唯一键（不同平台的数字 id 会撞）。
@@ -388,6 +388,11 @@ class ShortVideo {
     String? videoId,
     double? updatedAt,
     int? playExpiresAt,
+    /// 显式把地址清空（配合 [playExpiresAt] 归零）。
+    ///
+    /// `playUrl: null` 走的是「不改」，没法表达「清掉」，所以另开一个开关。
+    /// 用于发现这条库存地址其实属于别的视频时把它清掉，逼下一次按条目 id 重解析。
+    bool clearPlayUrl = false,
   }) => ShortVideo(
     id: id,
     platform: platform,
@@ -395,10 +400,10 @@ class ShortVideo {
     author: author ?? this.author,
     cover: cover ?? this.cover,
     durationMs: durationMs ?? this.durationMs,
-    playUrl: playUrl ?? this.playUrl,
+    playUrl: clearPlayUrl ? '' : (playUrl ?? this.playUrl),
     videoId: videoId ?? this.videoId,
     updatedAt: updatedAt ?? this.updatedAt,
-    playExpiresAt: playExpiresAt ?? this.playExpiresAt,
+    playExpiresAt: clearPlayUrl ? 0 : (playExpiresAt ?? this.playExpiresAt),
   );
 
   Map<String, dynamic> toJson() => {

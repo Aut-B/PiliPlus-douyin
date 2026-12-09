@@ -306,9 +306,9 @@ abstract final class ShortVideoMediaCache {
       // 不再先等一次注定 MissingPluginException 的原生调用。
       final dartOnly = isTiktok && Platform.isAndroid;
       var effectiveCookie = cookie;
-      if (isTiktok && !dartOnly && video.videoId.isNotEmpty) {
+      if (isTiktok && !dartOnly && video.resolveId.isNotEmpty) {
         effectiveCookie = await TikTokDartResolver.ensureCookie(
-          video.videoId,
+          video.resolveId,
           existing: cookie,
           allowFetch: false,
         );
@@ -377,7 +377,7 @@ abstract final class ShortVideoMediaCache {
       // 二、收藏里存的是签名直链，过一阵必然 403。用 videoId 回视频页重新
       // 解析一条新地址再下一次。
       final skipNativeRelink = isTiktok && noNative;
-      if (video.videoId.isNotEmpty && !skipNativeRelink) {
+      if (video.resolveId.isNotEmpty && !skipNativeRelink) {
         final fresh = await ShortVideoWeb.resolvePlayUrl(
           platformId: video.platform,
           videoId: video.resolveId,
@@ -497,23 +497,23 @@ abstract final class ShortVideoMediaCache {
     // 安卓没有原生通道，cookieHeader 会抛 MissingPluginException，忽略即可，
     // 仍然靠页面自己下发 tt_chain_token。
     var pageCookie = cookie;
-    if (video.videoId.isNotEmpty) {
+    if (video.resolveId.isNotEmpty) {
       try {
         pageCookie = await ShortVideoWeb.cookieHeader('tiktok.com');
       } catch (_) {}
     }
-    final page = video.videoId.isEmpty
+    final page = video.resolveId.isEmpty
         ? null
         : await TikTokDartResolver.resolve(
-            video.videoId,
+            video.resolveId,
             force: true,
             cookie: pageCookie,
           );
     // 页面已经抓过一次，这里只合并缓存里的 cookie，不再发请求。
-    final effectiveCookie = video.videoId.isEmpty
+    final effectiveCookie = video.resolveId.isEmpty
         ? cookie
         : await TikTokDartResolver.ensureCookie(
-            video.videoId,
+            video.resolveId,
             existing: cookie,
             allowFetch: false,
           );

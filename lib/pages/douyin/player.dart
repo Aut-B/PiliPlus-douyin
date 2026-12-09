@@ -10,6 +10,7 @@ import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/player_bridge.dart';
 import 'package:PiliPlus/pages/douyin/playlist.dart';
 import 'package:PiliPlus/pages/douyin/queue.dart';
+import 'package:PiliPlus/pages/douyin/repo.dart';
 import 'package:PiliPlus/pages/douyin/rootscan.dart';
 import 'package:PiliPlus/pages/douyin/shuffle_store.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
@@ -352,6 +353,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   int _watchdogOpenBusyRetries = 0;
   int _openStartPositionMs = 0;
   bool _firstFrameSeen = false;
+
+  /// 已经核对过归属的 open 会话号。每次 open 加一，保证一条只查一次。
+  int _identityCheckedSession = -1;
+
+  /// 本次 open 的来源（initial / next / retry / auto …）。
+  /// 首帧后的「地址不属于该视频」处理要据此决定：自动流跳过，手动播停在报错。
+  String _openSource = 'initial';
   bool _recovering = false;
   int _autoRecoverCount = 0;
   int _recoverStreak = 0;
@@ -854,6 +862,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     // 必须返回视频页手动播才恢复。带位置就原地接着播。
     int? resumeFromMs,
   }) async {
+    _openSource = source;
     if (_disposed || _leaving || _queue.isEmpty) {
       _diagSwitchBlocked(
         source,
@@ -1789,7 +1798,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final short = entry.short;
     final platform =
         ShortVideoPlatform.fromId(short?.platform) ?? ShortVideoPlatform.douyin;
-    final vid = short?.videoId ?? '';
+    final vid = short?.resolveId ?? '';
     return <String, Object?>{
       'title': entry.title,
       'platform': platform.id,
@@ -2261,6 +2270,75 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     } catch (_) {}
   }
 
+  /// 首帧之后核对「这条流真的是这条视频」。
+  ///
+  /// 2026-12-09 用户第三次报「TikTok 播成别的视频」：213 修好了缓存键与解析 id，
+  /// 但**已经按旧 bug 写进收藏的地址**仍会被 `fresh-direct` 直接播，没有任何
+  /// 归属校验——所以表现是"每次都稳定播同一个错视频"。
+  ///
+  /// 客观信号只有 mpv 自己报的真实时长：条目声明时长与它差 > max(3s, 20%)
+  /// 就认定这条地址不属于该条目。**不做任何猜测式清理**——伤感版那几条能看的
+  /// 地址时长是对得上的，永远不会被这里动到。
+  void _verifyMediaIdentity(int session) {
+    if (_identityCheckedSession == session) return;
+    _identityCheckedSession = session;
+    final video = _current.short;
+    if (video == null) return;
+    final declared = video.durationMs;
+    final actual = _player.durationInMilliseconds;
+    if (declared <= 0 || actual <= 0) return;
+    final diff = (actual - declared).abs();
+    final tolerance = declared * 20 ~/ 100 > 3000
+        ? declared * 20 ~/ 100
+        : 3000;
+    if (diff <= tolerance) return;
+    unawaited(
+      _purgeMismatchedMedia(video: video, declared: declared, actual: actual),
+    );
+  }
+
+  /// 地址不属于这条视频：清掉库存地址与该条解析缓存，逼下一次按条目 id 重解析。
+  Future<void> _purgeMismatchedMedia({
+    required ShortVideo video,
+    required int declared,
+    required int actual,
+  }) async {
+    DiagProbe.event('media-mismatch', <String, Object?>{
+      'key': video.key,
+      'declaredMs': declared,
+      'actualMs': actual,
+      'index': _index,
+      'source': _openSource,
+    });
+    ShortVideoWeb.clearPlayUrlCache(video);
+    final platform = ShortVideoPlatform.fromId(video.platform);
+    if (platform != null) {
+      final list = ShortVideoRepo.load(platform);
+      var changed = false;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].key != video.key) continue;
+        list[i] = list[i].copyWith(clearPlayUrl: true);
+        changed = true;
+        break;
+      }
+      if (changed) ShortVideoRepo.save(platform, list);
+    }
+    if (!mounted) return;
+    final autoFlow = _openSource != 'initial' &&
+        _openSource != 'playlist-select' &&
+        _openSource != 'previous' &&
+        _openSource != 'next' &&
+        _openSource != 'retry';
+    if (autoFlow && _queue.length > 1) {
+      // 自动连播遇到串台条：跳过它，别让用户看到别人的视频。
+      unawaited(_skipToNext('media-mismatch'));
+      return;
+    }
+    setState(() {
+      _error = '这条地址不属于该视频（时长不符），已清除。点「重试解析」重新取地址';
+    });
+  }
+
   void _onFirstFrameWatchdog(int session) {
     _firstFrameWatchdog = null;
     if (_disposed || _leaving || session != _openSession) return;
@@ -2297,6 +2375,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       });
       // 首帧到了：挂两条轻量健康采样，给「整条都卡」的条目分组留证据。
       _scheduleVideoHealthProbes(session);
+      // 首帧后立刻核对「这条流是不是这条视频」——只在时长可信时判定，
+      // 见 [_verifyMediaIdentity]。不额外发网络请求，用 mpv 报的真实时长。
+      _verifyMediaIdentity(session);
       return;
     }
     final sinceOpenMs =
@@ -5741,7 +5822,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _diagComments(
         'opened',
         platform: platform,
-        videoId: video?.videoId ?? '',
+        videoId: video?.resolveId ?? '',
       );
       unawaited(_ensureComments());
     }
@@ -5766,7 +5847,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final video = _current.short;
     final platform =
         ShortVideoPlatform.fromId(video?.platform) ?? ShortVideoPlatform.douyin;
-    final videoId = video?.videoId ?? '';
+    final videoId = video?.resolveId ?? '';
     return (
       platform: platform,
       videoId: videoId,
@@ -6193,7 +6274,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final video = entry.short;
     final platform =
         ShortVideoPlatform.fromId(video?.platform) ?? ShortVideoPlatform.douyin;
-    final videoId = video?.videoId ?? '';
+    final videoId = video?.resolveId ?? '';
     final bvid = entry.bvid ?? '';
     final shareUrl = bvid.isNotEmpty
         ? 'https://www.bilibili.com/video/$bvid'
@@ -6604,7 +6685,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   /// 「去登录」必须打开 App 内的网页：评论抓取读的是原生 WKWebView 那罐
   /// cookie，外部浏览器登录不会回传。登录完成回到播放页，再点「重新加载」。
   Future<void> _openLoginWeb(ShortVideoPlatform platform) async {
-    final videoId = _current.short?.videoId ?? '';
+    final videoId = _current.short?.resolveId ?? '';
     _diagComments('login-open', platform: platform, videoId: videoId);
     try {
       await ShortVideoWeb.open(platform);

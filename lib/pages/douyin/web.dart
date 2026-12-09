@@ -265,9 +265,11 @@ abstract final class ShortVideoWeb {
     _playUrlAt.remove(key);
     // 纯 Dart 解析器也有自己的 20 分钟缓存；不清掉的话，播放失败后的
     // 「重新解析」会原样拿回同一个坏地址。只清 TikTok，抖音不碰。
+    // 键必须与解析时一致：解析传的是 `resolveId`（TikTok = 条目 id），
+    // 这里再用旧有的 `videoId` 会清不到真正那一格。
     if (video.platform == ShortVideoPlatform.tiktok.id &&
-        video.videoId.isNotEmpty) {
-      TikTokDartResolver.clear(video.videoId);
+        video.resolveId.isNotEmpty) {
+      TikTokDartResolver.clear(video.resolveId);
     }
   }
 
