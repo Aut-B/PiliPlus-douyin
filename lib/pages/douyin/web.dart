@@ -562,7 +562,14 @@ abstract final class ShortVideoWeb {
           ];
     for (final url in candidates) {
       if (await _probePlayable(url, ua, platform.referer)) {
-        final resolved = ShortVideoResolved(url: url, expiresAt: 0);
+        // 这条兜底只能拼出地址，给不出标题/作者/封面/时长。
+        // 标 metaIncomplete，导入路径据此走「只拿到地址」的提示，
+        // 不再把空元数据当成完整解析结果落库。
+        final resolved = ShortVideoResolved(
+          url: url,
+          expiresAt: 0,
+          metaIncomplete: true,
+        );
         _playUrlCache[cacheKey] = resolved;
         _playUrlAt[cacheKey] = DateTime.now();
         DiagProbe.event('resolve-fallback', <String, Object?>{
@@ -571,6 +578,7 @@ abstract final class ShortVideoWeb {
           'host': Uri.tryParse(url)?.host ?? '',
           'uaKind': ua.contains('musically') ? 'app' : 'web',
           'hasCookie': _sessionCookie.isNotEmpty,
+          'metaIncomplete': true,
         });
         return resolved;
       }
@@ -583,7 +591,12 @@ abstract final class ShortVideoWeb {
         videoId: videoId,
       );
       if (viaPage != null && viaPage.isNotEmpty) {
-        final resolved = ShortVideoResolved(url: viaPage, expiresAt: 0);
+        // 同 _resolvePlayUrlFallback：只有地址、没有元数据。
+        final resolved = ShortVideoResolved(
+          url: viaPage,
+          expiresAt: 0,
+          metaIncomplete: true,
+        );
         _playUrlCache[cacheKey] = resolved;
         _playUrlAt[cacheKey] = DateTime.now();
         DiagProbe.event('resolve-via-page', <String, Object?>{
@@ -591,6 +604,7 @@ abstract final class ShortVideoWeb {
           'videoId': videoId,
           'host': Uri.tryParse(viaPage)?.host ?? '',
           'hasCookie': true,
+          'metaIncomplete': true,
         });
         return resolved;
       }
@@ -723,10 +737,42 @@ abstract final class ShortVideoWeb {
         const Duration(seconds: 8),
       );
       final mime = response.headers.contentType?.mimeType ?? '';
-      final ok =
-          (response.statusCode == 200 || response.statusCode == 206) &&
-          !mime.contains('html');
-      await response.drain<void>();
+      final statusOk =
+          response.statusCode == 200 || response.statusCode == 206;
+      // 必须真的读到至少 1 个字节才算可播。
+      //
+      // 2026-12-09 实证：抖音长期接口 `aweme/v1/play/?video_id=` 对无效/过期 id
+      // 返回 **HTTP 200 + content-length: 0 + 无 Content-Type**（两个域名
+      // iesdouyin / snssdk 都一样）。旧判据只看「200 且 mime 不含 html」——
+      // 空响应的 mime 是 ''，不含 html，于是被判成「可播」，把一条 0 字节地址
+      // 存进收藏。表现就是用户看到的：标题/作者/封面/时长全空、播放黑屏、
+      // 缓存只有 2 秒音频然后回头重播。
+      //
+      // 现在要求 content-length > 0（若有该头）且实际读到的字节数 > 0。
+      final declared = response.contentLength;
+      var readBytes = 0;
+      try {
+        await for (final chunk in response) {
+          readBytes += chunk.length;
+          // 只确认能出流，不把整段视频拉下来。
+          if (readBytes > 0) break;
+        }
+      } catch (_) {
+        // 读到一半断开：已读到的字节数仍然有效，交给下面的判断。
+      }
+      final ok = statusOk &&
+          !mime.contains('html') &&
+          declared != 0 &&
+          readBytes > 0;
+      if (!ok) {
+        DiagProbe.event('probe-not-playable', <String, Object?>{
+          'host': Uri.tryParse(url)?.host ?? '',
+          'status': response.statusCode,
+          'declared': declared,
+          'read': readBytes,
+          'mime': mime,
+        });
+      }
       return ok;
     } catch (_) {
       return false;

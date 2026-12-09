@@ -417,6 +417,7 @@ class ShortVideoResolved {
     this.cover = '',
     this.durationMs = 0,
     this.expiresAt = 0,
+    this.metaIncomplete = false,
   });
 
   final String url;
@@ -424,6 +425,17 @@ class ShortVideoResolved {
   final String author;
   final String cover;
   final int durationMs;
+
+  /// 这次解析只拿到了地址，没拿到标题/作者/时长这类元数据。
+  ///
+  /// 兜底链路（`aweme/v1/play/?video_id=` 长期接口、带 cookie 的网页播放页）
+  /// 只能拼出一条 URL，给不出元数据。以前这种结果和「完整解析」长得一样，
+  /// 调用方看到 `url.isNotEmpty` 就当成功落库，于是收藏里出现一批
+  /// 「未知作者 / 0:00 / 无封面」的条目——用户 2026-12-09 报的正是这个。
+  ///
+  /// 现在显式标出来：导入路径据此走「只拿到地址、可能播不了」的提示，
+  /// 而不是显示「已添加 N 条」。
+  final bool metaIncomplete;
 
   /// 这条直链的过期时间（毫秒时间戳），0 表示未知。
   ///

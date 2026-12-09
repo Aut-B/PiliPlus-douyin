@@ -342,9 +342,29 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   bool _metaBackfilling = false;
   bool _metaBackfillPending = false;
 
-  /// 详情里也补不到元数据的条目，本次会话不再反复解析（每次都要开一个
-  /// 离屏网页，6S 上很贵）。
-  final Set<String> _metaMisses = <String>{};
+  /// 详情里也补不到元数据的条目 → 上次尝试的时间（毫秒）。
+  ///
+  /// 以前是 `Set<String>`：一次补不到就永久跳过，只有登录后 `clear()` 才放开。
+  /// 于是那批「早期链接导入、元数据全空」的条目永远停在「未知作者 / 0:00 /
+  /// 无封面」，用户只能删了重导（2026-12-09 报的问题）。
+  ///
+  /// 现在带时间戳：超过 [_metaMissRetryAfterMs] 允许再试一轮。仍然保留冷却，
+  /// 因为每次重试都要开一次离屏网页，6S 上很贵。
+  final Map<String, int> _metaMisses = <String, int>{};
+
+  /// 补元数据失败后的冷却时间。进收藏页时顺带重试一轮，不用用户手动删。
+  static const int _metaMissRetryAfterMs = 10 * 60 * 1000;
+
+  /// 这条是否还在冷却期内（在冷却内就跳过，别每次都开离屏网页）。
+  bool _metaMissCooling(String key) {
+    final at = _metaMisses[key];
+    if (at == null) return false;
+    if (DateTime.now().millisecondsSinceEpoch - at < _metaMissRetryAfterMs) {
+      return true;
+    }
+    _metaMisses.remove(key);
+    return false;
+  }
 
   /// 只要标题 / 作者还空着就值得补一次；不再要求 `videoId` 非空——
   /// 详情页 URL 认的是 aweme / item id（[ShortVideo.id]），不是 `play_addr.uri`。
@@ -379,7 +399,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   /// 每轮最多补 [_metaBackfillLimit] 条；刚同步下来的条目优先。
   Future<void> _backfillMetaRound() async {
     final targets = _videos
-        .where((e) => _needsMeta(e) && !_metaMisses.contains(e.key))
+        .where((e) => _needsMeta(e) && !_metaMissCooling(e.key))
         .toList(growable: false)
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
     for (final target in targets.take(_metaBackfillLimit)) {
@@ -414,10 +434,35 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
           : null;
       // 一个字段都没变就记一笔，别每轮都重开一次离屏网页（6S 上很贵）。
       if (desc == null && by == null && ms == null) {
-        _metaMisses.add(key);
+        // 记时间戳而不是永久拉黑：冷却期过后允许再试一轮，
+        // 用户不用删了重导（2026-12-09 报的那批旧条目）。
+        _metaMisses[key] = DateTime.now().millisecondsSinceEpoch;
+        // 元数据一个都没补到，但解析这次确实拿到了一条新地址 ——
+        // 旧条目的 playUrl 很可能就是坏的（`aweme/v1/play/` 空响应那类），
+        // 一并换掉，别让它继续播黑屏。
+        if (resolved.url.isNotEmpty && resolved.url != current.playUrl) {
+          final replaced = current.copyWith(
+            playUrl: resolved.url,
+            playExpiresAt: resolved.expiresAt,
+          );
+          setState(() => _videos[index] = replaced);
+          ShortVideoRepo.save(platform, _videos);
+          DiagProbe.event('backfill-replace-url', <String, Object?>{
+            'key': key,
+            'host': Uri.tryParse(resolved.url)?.host ?? '',
+          });
+        }
         continue;
       }
-      final updated = current.copyWith(desc: desc, author: by, durationMs: ms);
+      final updated = current.copyWith(
+        desc: desc,
+        author: by,
+        durationMs: ms,
+        // 地址一起换：解析成功说明这次真的拿到了可播地址，
+        // 旧条目里那条坏的（空响应/过期）留着只会继续黑屏。
+        playUrl: resolved.url.isNotEmpty ? resolved.url : null,
+        playExpiresAt: resolved.expiresAt,
+      );
       setState(() => _videos[index] = updated);
       ShortVideoRepo.save(platform, _videos);
       _metaMisses.remove(key);
@@ -784,6 +829,21 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       }
       _pendingLink = null;
       _linkNeedsLogin = false;
+      // 只拿到地址、没拿到元数据：这条很可能是空的/残的流（2026-12-09 实证，
+      // `aweme/v1/play/` 对无效 id 返回 200 + 0 字节）。不能显示「已添加」，
+      // 否则用户以为加成功了，点开却是黑屏 + 2 秒音频。
+      if (resolved.metaIncomplete) {
+        DiagProbe.event('link-add-meta-incomplete', <String, Object?>{
+          'platform': target.id,
+          'videoId': link.videoId,
+          'host': Uri.tryParse(resolved.url)?.host ?? '',
+        });
+        _linkFailed(
+          '这条只拿到播放地址、没解析出标题和时长，可能播不了。'
+          '请打开网页确认能播后再试，或换一条完整分享链接',
+        );
+        return;
+      }
       final title = resolved.title.trim();
       final video = ShortVideo(
         id: link.videoId,
