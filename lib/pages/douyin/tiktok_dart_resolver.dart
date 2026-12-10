@@ -207,16 +207,19 @@ abstract final class TikTokDartResolver {
       } else if (status != 200) {
         reason = 'network';
       } else {
-        final playAddr = _pickPlayAddr(text);
-        if (playAddr != null) {
+        // 和原生侧同一条规矩：只从「属于这条 id」的对象里取，避免拿到推荐流
+        // 第一条别人的视频（2026-12-10 iPad 实测：重解析多少次都是同一支错片）。
+        final scoped = _scopeToId(text, videoId);
+        final playAddr = scoped == null ? null : _pickPlayAddr(scoped);
+        if (playAddr != null && scoped != null) {
           resolved = ShortVideoResolved(
             url: playAddr,
-            title: _pickString(text, 'desc') ?? '',
-            author: _pickString(text, 'nickname') ?? '',
+            title: _pickString(scoped, 'desc') ?? '',
+            author: _pickString(scoped, 'nickname') ?? '',
             cover: ShortVideo.thumbnailCover(
-              _pickString(text, 'cover') ?? '',
+              _pickString(scoped, 'cover') ?? '',
             ),
-            durationMs: _pickDurationMs(text),
+            durationMs: _pickDurationMs(scoped),
             expiresAt: _expiresAt(playAddr),
           );
           reason = 'ok';
@@ -320,6 +323,33 @@ abstract final class TikTokDartResolver {
       }
     } catch (_) {}
     return cookies;
+  }
+
+  /// 把整页裁到「属于这条 id」的那个对象。
+  ///
+  /// 2026-12-10 iPad 实测：TikTok 每次重解析都拿到同一支别人的视频。
+  /// `@i/video/<id>` 页里除了本条，常还嵌推荐流；整页取第一个 `playAddr`
+  /// 就是推荐第一条。这里按 `"id":"<videoId>"` 起截一段（到下一个 `"id":`），
+  /// 取不到就返回 null——宁可判「未解析」，也不播别人的。
+  static String? _scopeToId(String text, String videoId) {
+    if (videoId.isEmpty) return null;
+    final needles = <String>[
+      '"id":"$videoId"',
+      '"id": "$videoId"',
+      '"aweme_id":"$videoId"',
+      '"awemeId":"$videoId"',
+      '"itemId":"$videoId"',
+    ];
+    int best = -1;
+    for (final needle in needles) {
+      final at = text.indexOf(needle);
+      if (at >= 0 && (best < 0 || at < best)) best = at;
+    }
+    if (best < 0) return null;
+    final rest = text.substring(best);
+    final window = rest.length > 20000 ? rest.substring(0, 20000) : rest;
+    final next = window.indexOf('"id":', 32);
+    return next > 0 ? window.substring(0, next) : window;
   }
 
   /// 从页面里取 `playAddr`（camelCase），反转义后要求是 http + `/video/tos/`。

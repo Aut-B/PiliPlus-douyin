@@ -1842,11 +1842,18 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       var foundMeta = ShortVideoPlayMeta()
       if let data = data, data.count > 1024, data.count < 4_000_000,
          let text = String(data: data, encoding: .utf8) {
-        picked = ShortVideoPlayResolver.pickDetailed(text)
-        foundMeta = ShortVideoPlayResolver.parseMeta(
-          text,
-          platform: self.platform
-        )
+        // TikTok 必须先把响应裁到「属于这条 id」的对象再取地址，
+        // 否则拿到的是推荐流里第一条别人的视频（2026-12-10 iPad 实测）。
+        let scoped: String? = self.platform == "tiktok"
+          ? ShortVideoPlayResolver.scopedToId(text, self.videoId)
+          : text
+        if let scoped = scoped {
+          picked = ShortVideoPlayResolver.pickDetailed(scoped)
+          foundMeta = ShortVideoPlayResolver.parseMeta(
+            scoped,
+            platform: self.platform
+          )
+        }
       }
       let bytes = data?.count ?? 0
       let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
@@ -2252,6 +2259,19 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   }
 
   private func consume(_ text: String, stats: String = "") {
+    // TikTok 只认「属于这条 id」的那段文本。
+    //
+    // 2026-12-10 用户 iPad 实测：215 之后仍然播别人的视频，且重解析多少次都是
+    // 同一支——因为收藏页/详情页回来的常常是推荐流（itemList/feed），整段里
+    // 第一个 play_addr 属于第一条推荐，不是用户点的那条。这里先按 id 裁窗口，
+    // 裁不到就直接丢掉这份响应（宁可判「未解析」，也不播别人的）。
+    var body = text
+    if self.platform == "tiktok", !self.videoId.isEmpty {
+      guard let scoped = ShortVideoPlayResolver.scopedToId(text, self.videoId) else {
+        return
+      }
+      body = scoped
+    }
     // 144 的 main-stack 抓到：这里在**主线程**对整段（可达 60 万字符）网页文本做
     // parseMeta/pick，内部 split 全量切分，6S 上单次可达 5.3 秒，把主线程直接堵死
     // （画面/滑动全卡）。改成在后台线程解析，只在主线程回写状态/finish。
@@ -2263,13 +2283,13 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self else { return }
       PipTrace.setPhase("play-parse")
-      let parsedMeta = ShortVideoPlayResolver.parseMeta(text, platform: platform)
-      let picked = ShortVideoPlayResolver.pickDetailed(text)
+      let parsedMeta = ShortVideoPlayResolver.parseMeta(body, platform: platform)
+      let picked = ShortVideoPlayResolver.pickDetailed(body)
       let pickedURL = picked?.url
       let pickedSource = picked?.source ?? "none"
-      let pageBytes = text.utf8.count
-      let pickedURI = ShortVideoPlayResolver.pickPlayURI(text)
-      let lower = text.lowercased()
+      let pageBytes = body.utf8.count
+      let pickedURI = ShortVideoPlayResolver.pickPlayURI(body)
+      let lower = body.lowercased()
       // 风控 / 验证页和登录墙是两回事：captcha、verify、访问频繁说明平台
       // 拦了这次请求，不是用户没登录。混在一起会让已登录用户一直看到
       // 「需要登录网页」。
@@ -2752,6 +2772,41 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     if let url = pickPlayAddrCamel(text) { return (url, "camel") }
     if let url = pickAnyCDN(text) { return (url, "cdn") }
     return nil
+  }
+
+  /// 把整段响应裁到「属于 expectedId 的那个对象」。
+  ///
+  /// 2026-12-09 iPad 实测：TikTok 无论哪个收藏夹、无论重解析多少次，拿到的都是
+  /// **同一个别的视频**。原因在这里——[pickDetailed] 取的是整段响应里**第一个**
+  /// play_addr/playAddr；而收藏页拉到的往往是推荐流（itemList / feed），
+  /// 第一条根本不是用户点的那条，于是稳定地播成别人的片、每次还都是同一支。
+  ///
+  /// 这里从 `"id":"<expectedId>"` 起截一段窗口（到下一个 `"id":` 或 20000 字符），
+  /// 之后所有元数据/地址解析都只在这段里做。找不到就返回 nil——
+  /// **宁可这条判「未解析」，也绝不拿别人的流**。
+  static func scopedToId(_ text: String, _ expectedId: String) -> String? {
+    guard !expectedId.isEmpty else { return nil }
+    let needles = [
+      "\"id\":\"\(expectedId)\"",
+      "\"id\": \"\(expectedId)\"",
+      "\"aweme_id\":\"\(expectedId)\"",
+      "\"awemeId\":\"\(expectedId)\"",
+      "\"itemId\":\"\(expectedId)\"",
+      "\"item_id\":\"\(expectedId)\"",
+    ]
+    var best: Range<String.Index>?
+    for needle in needles {
+      guard let r = text.range(of: needle) else { continue }
+      if best == nil || r.lowerBound < best!.lowerBound { best = r }
+    }
+    guard let hit = best else { return nil }
+    var window = String(text[hit.lowerBound...].prefix(20000))
+    // 截到下一个对象的 id 键，避免窗口跨进下一条、把别人的 playAddr 抓进来。
+    let afterKey = window.index(window.startIndex, offsetBy: min(32, window.count))
+    if let next = window.range(of: "\"id\":", range: afterKey..<window.endIndex) {
+      window = String(window[..<next.lowerBound])
+    }
+    return window.isEmpty ? nil : window
   }
 
   private static func pickPlayAddr(_ text: String) -> String? {
