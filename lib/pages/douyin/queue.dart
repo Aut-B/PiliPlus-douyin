@@ -1,4 +1,4 @@
-import 'dart:io';
+﻿import 'dart:io';
 
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
@@ -316,20 +316,31 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       userAgent: platform.userAgent,
     );
     if (resolved != null) {
+      // 交给播放器之前先确认这台设备真能从这条地址取到字节（iPad 黑屏的
+      // 典型是 0 字节；顺便挑出能出流的那套 UA）。
+      final egressUa = await _egressUa(resolved.url, platform, cookie);
+      if (egressUa == null) {
+        ShortVideoWeb.lastPlayUrlError = 'egress';
+        DiagProbe.event('egress-blocked', <String, Object?>{
+          'key': video.key,
+          'host': Uri.tryParse(resolved.url)?.host ?? '',
+        });
+        return null;
+      }
       ShortVideoPlayStats.noteNetwork(video.key, tiktok: true);
       _rememberResolved(video, resolved);
       diagStreamChoice(
         video: video,
         kind: 'tiktok-relink',
         url: resolved.url,
-        userAgent: playUa,
+        userAgent: egressUa,
         referer: platform.referer,
         cookie: cookie,
         expiresAt: resolved.expiresAt,
       );
       return QueueMedia(
         url: resolved.url,
-        userAgent: playUa,
+        userAgent: egressUa,
         referer: platform.referer,
         cookie: cookie,
       );
@@ -411,6 +422,21 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       userAgent: platform.userAgent,
     );
     if (resolved != null && resolved.url.isNotEmpty) {
+      // TikTok 这条兜底同样要看出流：手机能播、iPad 黑屏的差别就在这里。
+      var finalUa = playUa;
+      if (platform == ShortVideoPlatform.tiktok) {
+        final egressUa = await _egressUa(resolved.url, platform, cookie);
+        if (egressUa == null) {
+          ShortVideoWeb.lastPlayUrlError = 'egress';
+          DiagProbe.event('egress-blocked', <String, Object?>{
+            'key': video.key,
+            'host': Uri.tryParse(resolved.url)?.host ?? '',
+            'kind': 'relink-last',
+          });
+          return null;
+        }
+        finalUa = egressUa;
+      }
       ShortVideoPlayStats.noteNetwork(
         video.key,
         tiktok: platform == ShortVideoPlatform.tiktok,
@@ -420,14 +446,14 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
         video: video,
         kind: 'relink-last',
         url: resolved.url,
-        userAgent: playUa,
+        userAgent: finalUa,
         referer: platform.referer,
         cookie: cookie,
         expiresAt: resolved.expiresAt,
       );
       return QueueMedia(
         url: resolved.url,
-        userAgent: playUa,
+        userAgent: finalUa,
         referer: platform.referer,
         cookie: cookie,
       );
@@ -599,6 +625,95 @@ Future<bool> _probe(
   } finally {
     client.close(force: true);
   }
+}
+
+/// 每条 URL 上一次「能出流的 UA」缓存（10 分钟），避免每次起播都多打两次探测。
+final Map<String, String> _egressUaCache = <String, String>{};
+final Map<String, int> _egressUaAt = <String, int>{};
+
+/// iPad 出流探测：用**即将下发给播放器的 header** 真打一次 Range 0-1。
+///
+/// 2026-12-11 用户 iPad 实测：TikTok 解析出的地址 iPhone 能播、iPad 黑屏。
+/// mpv 拿到 0 字节就是黑屏 + positionMs 恒 0，UI 上看不出是"地址不对"还是
+/// "这台机器拉不到"。这里在交给播放器之前先替它打一枪：读到 ≥1 字节才算
+/// 真能出流，并把 status/contentLength/mime/bytes 全落进诊断。
+///
+/// 返回能出流的 UA：先试播放 UA，再试页面移动 UA（某些 CDN 对 UA 敏感）。
+/// 两套都读不到字节 → 返回 null，调用方按「未解析」处理，不再黑屏干等。
+Future<String?> _egressUa(
+  String url,
+  ShortVideoPlatform platform,
+  String cookie,
+) async {
+  final nowMs = DateTime.now().millisecondsSinceEpoch;
+  final cachedUa = _egressUaCache[url];
+  final at = _egressUaAt[url] ?? 0;
+  if (cachedUa != null && nowMs - at < 10 * 60 * 1000) return cachedUa;
+  final candidates = <String>{
+    playbackUserAgentFor(platform),
+    platform.mobileUserAgent,
+  };
+  for (final ua in candidates) {
+    final r = await _probeEgress(url, ua, platform.referer, cookie);
+    DiagProbe.event('egress-probe', <String, Object?>{
+      'host': Uri.tryParse(url)?.host ?? '',
+      'uaKind': ua.contains('musically') ? 'app' : 'web',
+      'status': r.status,
+      'contentLength': r.contentLength,
+      'bytes': r.bytes,
+      'mime': r.mime,
+      'hasCookie': cookie.isNotEmpty,
+    });
+    if (r.bytes > 0) {
+      _egressUaCache[url] = ua;
+      _egressUaAt[url] = nowMs;
+      return ua;
+    }
+  }
+  return null;
+}
+
+/// 真读一次字节：Range 0-1 + 与播放器一致的 UA/referer/cookie。
+Future<({int status, int contentLength, int bytes, String mime})> _probeEgress(
+  String url,
+  String userAgent,
+  String referer,
+  String cookie,
+) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+  var status = -1;
+  var contentLength = -1;
+  var bytes = 0;
+  var mime = '';
+  try {
+    final request = await client.getUrl(Uri.parse(url));
+    request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
+    request.headers.set(HttpHeaders.userAgentHeader, userAgent);
+    if (referer.isNotEmpty) {
+      request.headers.set(HttpHeaders.refererHeader, referer);
+    }
+    if (cookie.isNotEmpty) {
+      request.headers.set(HttpHeaders.cookieHeader, cookie);
+    }
+    final response = await request.close().timeout(const Duration(seconds: 8));
+    status = response.statusCode;
+    contentLength = response.contentLength;
+    mime = response.headers.contentType?.mimeType ?? '';
+    try {
+      await for (final chunk in response) {
+        bytes += chunk.length;
+        if (bytes > 0) break;
+      }
+    } catch (_) {}
+  } catch (e) {
+    DiagProbe.event('egress-error', <String, Object?>{
+      'host': Uri.tryParse(url)?.host ?? '',
+      'error': '$e',
+    });
+  } finally {
+    client.close(force: true);
+  }
+  return (status: status, contentLength: contentLength, bytes: bytes, mime: mime);
 }
 
 /// B 站：先要 cid，再要 playurl，最后把画面和声音拼成 `edl://`。

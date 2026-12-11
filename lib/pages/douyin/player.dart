@@ -3060,6 +3060,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         return '抖音需要登录后才能解析这条';
       case 'blocked':
         return '抖音判定这次请求异常，稍后再试';
+      case 'timeout':
+        return '解析超时（等了 15 秒仍没拿到可播地址），稍后重试';
+      case 'egress':
+        return '这条地址在这台设备上取不到数据（CDN 不出流），换网络或换设备再试';
       default:
         return '解析不出播放地址';
     }

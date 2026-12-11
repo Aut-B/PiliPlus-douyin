@@ -297,6 +297,12 @@ abstract final class ShortVideoWeb {
     bool force = false,
     bool ensureLogin = false,
   }) {
+    // 解析总预算：15s。
+    //
+    // iPad 上 TikTok 的页面常常没有「用户点的那条 id」的对象，于是候选页
+    // （0/1/2）各 12s 超时 + Dart 兜底 8s/12s，用户要干等 30–40 秒才看到失败。
+    // 这里给整条链路一个硬上限，超了立刻判「未解析」，先把体感救回来；
+    // 后台那条原生解析即使later 返回也不会再影响 UI（future 已收尾）。
     return _resolvePlayUrl(
       platformId: platformId,
       videoId: videoId,
@@ -305,7 +311,14 @@ abstract final class ShortVideoWeb {
       force: force,
       ensureLogin: ensureLogin,
       retried: false,
-    );
+    ).timeout(const Duration(seconds: 15), onTimeout: () {
+      lastPlayUrlError = 'timeout';
+      DiagProbe.event('resolve-budget-timeout', <String, Object?>{
+        'platform': platformId,
+        'videoId': videoId,
+      });
+      return null;
+    });
   }
 
   /// [retried] 是内部标记：会话续期后只再解析一次，避免反复等网页。
