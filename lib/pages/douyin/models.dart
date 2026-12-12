@@ -462,7 +462,16 @@ class ShortVideoResolved {
     this.durationMs = 0,
     this.expiresAt = 0,
     this.metaIncomplete = false,
+    this.verified = false,
   });
+
+  /// 这条地址是否**按条目 id 校验过**（取自「属于本条 id」的对象窗口）。
+  ///
+  /// 2026-12-12 用户点出病根：第一版把「整页第一个 playAddr」的错地址**落库**了，
+  /// 之后直接播库存、不再重解析 → 永远错。所以从现在起：
+  /// **只有 verified 的地址才允许写回收藏**；整页猜来的地址只用来临时播一次，
+  /// 绝不落库。
+  final bool verified;
 
   final String url;
   final String title;

@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:PiliPlus/pages/douyin/cache.dart';
+import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
@@ -167,6 +169,44 @@ abstract final class ShortVideoRepo {
   static void saveAutoCache(bool value) {
     try {
       GStorage.localCache.put(_autoCacheKey, value);
+    } catch (_) {}
+  }
+
+  static const String _purgeTiktokUrlKey = 'shortVideoPurgeTiktokUrlV1';
+
+  /// 一次性清掉 TikTok 条目里**已经存下来的播放地址**（以及本地缓存文件）。
+  ///
+  /// 2026-12-12 用户点出的病根：早期版本把「整页推荐流第一个 playAddr」这种错
+  /// 地址**持久化**进了收藏，之后播放直接用它、不再重解析，于是「永远错」。
+  /// 光靠新逻辑不落库救不了已存的毒，必须清一次：清完这些条目必须按条目 id
+  /// 重新解析，解析不出来就显示「未解析」，绝不再播别人的。
+  ///
+  /// 只清 TikTok，抖音不动；只清一次（flag 落 GStorage）。
+  static Future<void> purgeTiktokUrlsOnce() async {
+    try {
+      final Object? flag = GStorage.localCache.get(
+        _purgeTiktokUrlKey,
+        defaultValue: false,
+      );
+      if (flag == true) return;
+      final list = load(ShortVideoPlatform.tiktok);
+      var changed = 0;
+      final next = <ShortVideo>[];
+      for (final video in list) {
+        if (video.playUrl.isEmpty && video.playExpiresAt == 0) {
+          next.add(video);
+          continue;
+        }
+        next.add(video.copyWith(clearPlayUrl: true));
+        changed++;
+      }
+      if (changed > 0) save(ShortVideoPlatform.tiktok, next);
+      // 本地缓存文件也可能是「别人的片子」，一并清掉（只清 tiktok）。
+      await ShortVideoMediaCache.clearPlatform('tiktok');
+      GStorage.localCache.put(_purgeTiktokUrlKey, true);
+      DiagProbe.event('tiktok-url-purged', <String, Object?>{
+        'cleared': changed,
+      });
     } catch (_) {}
   }
 

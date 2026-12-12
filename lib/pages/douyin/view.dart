@@ -226,6 +226,13 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         ? Get.find<MainController>()
         : null;
     _mainBarOffset = _mainController?.barOffset;
+    // 一次性清掉旧版本存下的 TikTok 播放地址+本地缓存（只清一次），
+    // 清完再由 _reload 重新读列表；不清的话那些「永远错」的库存地址会一直播。
+    unawaited(
+      ShortVideoRepo.purgeTiktokUrlsOnce().then((_) {
+        if (mounted) _reload();
+      }),
+    );
     _reload();
     _refreshCacheSize();
     _status = _videos.isEmpty
@@ -331,7 +338,11 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         ..clear()
         ..addAll(stored);
     });
-    unawaited(_backfillMeta());
+    // 按需解析：进页面不再自动全量补元数据/解析。
+    //
+    // 用户 2026-12-12 明确要求：不该一进统一收藏夹就把 TikTok 全解析一遍，
+    // 应该是「进分组只列条目、点哪条才解析哪条」。backfill 只在用户主动刷新
+    // 时才会跑（见 _sync），进页面这里不再触发。
     unawaited(_refreshCachedState());
   }
 

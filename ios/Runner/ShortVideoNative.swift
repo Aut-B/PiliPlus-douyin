@@ -1642,8 +1642,14 @@ struct ShortVideoPlayMeta {
   var cover = ""
   var durationMs = 0
 
+  /// 地址是否按条目 id 校验过（取自「属于本条 id」的对象窗口）。
+  /// 只有它为 true 的地址才允许被 Dart 写回收藏，避免把整页猜来的错地址
+  /// 持久化成「永远错」。
+  var idVerified = false
+
   /// 后拿到的非空字段覆盖先拿到的：详情接口通常比首屏 HTML 更完整。
   mutating func merge(_ other: ShortVideoPlayMeta) {
+    if other.idVerified { idVerified = true }
     if !other.title.isEmpty { title = other.title }
     if !other.author.isEmpty { author = other.author }
     if !other.cover.isEmpty { cover = other.cover }
@@ -1657,6 +1663,7 @@ struct ShortVideoPlayMeta {
       "author": author,
       "cover": cover,
       "durationMs": durationMs,
+      "idVerified": idVerified,
       "reason": reason,
       // 直链自己的有效期：Dart 侧靠它判断「还新鲜」而不是用记录写入时间猜。
       // 取不到就是 0（未知），调用方会当成不新鲜多解析一次，绝不会误用过期地址。
@@ -1853,6 +1860,9 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
             scoped,
             platform: self.platform
           )
+          if picked?.source.hasPrefix("bound") == true {
+            foundMeta.idVerified = true
+          }
         }
       }
       let bytes = data?.count ?? 0
@@ -2287,6 +2297,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       let picked = ShortVideoPlayResolver.pickDetailed(body)
       let pickedURL = picked?.url
       let pickedSource = picked?.source ?? "none"
+      let pickedVerified = pickedSource.hasPrefix("bound")
       let pageBytes = body.utf8.count
       let pickedURI = ShortVideoPlayResolver.pickPlayURI(body)
       let lower = body.lowercased()
@@ -2308,6 +2319,7 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       DispatchQueue.main.async {
         guard !self.finished else { return }
         self.meta.merge(parsedMeta)
+        if pickedVerified { self.meta.idVerified = true }
         if let pickedURL = pickedURL {
           // WKWebView 不暴露页面下载字节；这里的 bytes 是桥回主线程的
           // 文本字节数，prefetch 那条才是真实下载字节。

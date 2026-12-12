@@ -396,6 +396,8 @@ abstract final class ShortVideoWeb {
             // 原生能给出 CDN 的过期时间就带上；给不出就 0，再由下面从
             // URL 自己的签名参数里兜一层。两条都拿不到才算「未知」。
             expiresAt: _expiresAt(raw['expiresAt'], value),
+            // 原生只有在「按条目 id 裁窗口取到」时才给 idVerified。
+            verified: raw['idVerified'] == true,
           );
         }
         final detail = raw['reason'];
@@ -649,6 +651,8 @@ abstract final class ShortVideoWeb {
           url: viaPage,
           expiresAt: 0,
           metaIncomplete: true,
+          // 网页兜底已按本条 id 裁过窗口，属于 id 校验通过。
+          verified: true,
         );
         _playUrlCache[cacheKey] = resolved;
         _playUrlAt[cacheKey] = DateTime.now();

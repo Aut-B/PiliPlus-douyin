@@ -179,6 +179,9 @@ abstract final class QueueBus {
 Future<QueueMedia?> fastOfflineMedia(QueueEntry entry) async {
   final video = entry.short;
   if (video == null) return null;
+  // TikTok 且时长未知（早期条目）：本地文件也可能是「别人的片子」缓存下来的。
+  // 在按条目 id 重解析拿到校验过的地址之前，不让本地文件直接播。
+  if (video.platform == 'tiktok' && video.durationMs <= 1000) return null;
   final local = await ShortVideoMediaCache.localPath(video, track: true);
   if (local == null) return null;
   ShortVideoPlayStats.noteLocal(video.key, tiktok: video.platform == 'tiktok');
@@ -307,6 +310,9 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   // 过期。唯一可靠的路子是回视频页重新解析一条，20 分钟内复用。
   if (platform == ShortVideoPlatform.tiktok &&
       video.resolveId.isNotEmpty) {
+    // 作者主页路线要 handle：把条目的 author 作为提示交给 Dart 解析器
+    // （只有像 handle 的才生效，昵称带空格会自动忽略）。
+    TikTokDartResolver.setAuthorHint(video.author);
     final resolved = await ShortVideoWeb.resolvePlayUrl(
       platformId: platform.id,
       videoId: video.resolveId,
@@ -423,6 +429,9 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   // —— 以前只给 TikTok 做这一步，抖音同步过来的条目就只剩「必须先缓存」
   // 一条路。解析出来直接流式播，不落盘；真解析不出来才需要缓存。
   if (video.resolveId.isNotEmpty) {
+    // 作者主页路线要 handle：把条目的 author 作为提示交给 Dart 解析器
+    // （只有像 handle 的才生效，昵称带空格会自动忽略）。
+    TikTokDartResolver.setAuthorHint(video.author);
     final resolved = await ShortVideoWeb.resolvePlayUrl(
       platformId: platform.id,
       videoId: video.resolveId,
@@ -504,6 +513,18 @@ bool _resolvedIsOtherVideo(ShortVideo video, ShortVideoResolved resolved) {
 /// 让「远端谁更新」判错。
 void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
   if (resolved.url.isEmpty) return;
+  // 只有「按条目 id 校验通过」的地址才允许落库。
+  //
+  // 2026-12-12 用户点出的病根：第一版把整页推荐流第一个 playAddr 的错地址存进了
+  // 收藏，之后直接播库存、不再重解析 → **永远错**。从现在起，未校验的地址只能
+  // 临时播这一次，绝不写回库存。
+  if (!resolved.verified) {
+    DiagProbe.event('url-not-persisted', <String, Object?>{
+      'key': video.key,
+      'host': Uri.tryParse(resolved.url)?.host ?? '',
+    });
+    return;
+  }
   if (video.playUrl == resolved.url &&
       video.playExpiresAt == resolved.expiresAt) {
     return;

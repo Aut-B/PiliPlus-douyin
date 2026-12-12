@@ -221,12 +221,23 @@ abstract final class TikTokDartResolver {
             ),
             durationMs: _pickDurationMs(scoped),
             expiresAt: _expiresAt(playAddr),
+            // 只从本条 id 的对象窗口里取，属于 id 校验通过。
+            verified: true,
           );
           reason = 'ok';
         } else if (_looksBlocked(text)) {
           reason = 'blocked';
         } else {
-          reason = 'notfound';
+          // 视频页里没有本条 id 的对象（整页只有推荐流）→ 换一条更准的路：
+          // 去作者主页搜这一条（用户 2026-12-12 建议：主页里全是该作者作品，
+          // 按 id 找比整页第一个准得多）。只有 author 看起来像 handle 时才走。
+          final viaAuthor = await _fetchViaAuthorPage(videoId, cookie);
+          if (viaAuthor != null) {
+            resolved = viaAuthor;
+            reason = 'ok';
+          } else {
+            reason = 'notfound';
+          }
         }
       }
       final page = TikTokPageResult(
@@ -527,4 +538,60 @@ abstract final class TikTokDartResolver {
     }
     return false;
   }
+
+  /// 作者主页路线：`https://www.tiktok.com/@<handle>`，仍按条目 id 裁窗口取地址。
+  ///
+  /// 只在 known handle（无空格、2~30 位字母数字下划线点）时走；否则返回 null。
+  static Future<ShortVideoResolved?> _fetchViaAuthorPage(
+    String videoId,
+    String cookie,
+  ) async {
+    final handle = _authorHandle;
+    if (handle == null || handle.isEmpty) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final uri = Uri.parse('https://www.tiktok.com/@$handle');
+      final request = await client.getUrl(uri);
+      request.headers.set(HttpHeaders.userAgentHeader, ShortVideoPlatform.tiktok.mobileUserAgent);
+      request.headers.set(HttpHeaders.refererHeader, ShortVideoPlatform.tiktok.referer);
+      if (cookie.isNotEmpty) request.headers.set(HttpHeaders.cookieHeader, cookie);
+      final response = await request.close().timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) { await response.drain<void>(); return null; }
+      final text = await response.transform(utf8.decoder).join();
+      final scoped = _scopeToId(text, videoId);
+      if (scoped == null) {
+        DiagProbe.event('author-page-scope-miss', <String, Object?>{
+          'videoId': videoId, 'handle': handle, 'pageBytes': text.length,
+        });
+        return null;
+      }
+      final url = _pickPlayAddr(scoped);
+      if (url == null) return null;
+      DiagProbe.event('author-page-hit', <String, Object?>{
+        'videoId': videoId, 'handle': handle,
+        'host': Uri.tryParse(url)?.host ?? '',
+      });
+      return ShortVideoResolved(
+        url: url,
+        title: _pickString(scoped, 'desc') ?? '',
+        author: _pickString(scoped, 'nickname') ?? '',
+        cover: ShortVideo.thumbnailCover(_pickString(scoped, 'cover') ?? ''),
+        durationMs: _pickDurationMs(scoped),
+        expiresAt: _expiresAt(url),
+        verified: true,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// 当前要解析的作者 handle（由调用方在请求前设置；空表示未知）。
+  static String? _authorHandle;
+  static void setAuthorHint(String? handle) {
+    final h = (handle ?? '').trim().replaceAll('@', '');
+    _authorHandle = RegExp(r'^[A-Za-z0-9._]{2,30}$').hasMatch(h) ? h : null;
+  }
+
 }
