@@ -694,6 +694,19 @@ abstract final class ShortVideoWeb {
         return null;
       }
       final text = await response.transform(utf8.decoder).join();
+      // TikTok 只认「属于本条 id」的那段：整页第一个 playAddr 往往是推荐流
+      // 第一条，直接拿来就是播成别人的视频（2026-12-12 用户复测仍是稳定串台）。
+      if (platform == ShortVideoPlatform.tiktok) {
+        final scoped = TikTokDartResolver.scopeToId(text, videoId);
+        if (scoped == null) {
+          DiagProbe.event('webpage-scope-miss', <String, Object?>{
+            'videoId': videoId,
+            'pageBytes': text.length,
+          });
+          return null;
+        }
+        return _pickPlayAddr(scoped, platform);
+      }
       return _pickPlayAddr(text, platform);
     } catch (_) {
       return null;

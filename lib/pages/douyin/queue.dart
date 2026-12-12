@@ -1,4 +1,4 @@
-﻿import 'dart:io';
+import 'dart:io';
 
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
@@ -273,19 +273,16 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   }
   // 新鲜的签名直链直接播，不要先绕一次网络解析。
   //
-  // 以前 TikTok 是无条件先 `resolvePlayUrl`：哪怕手里这条直链 30 分钟内都有效，
-  // 也要先打一次网络、等它返回才开播。弱网下就是「点了一点反应都没有」，用户理解成
-  // 「TikTok 强迫我先下载/先等它解析」。抖音那边一直是直链优先，只有 tiktok 分支
-  // 把顺序写反了。现在两边统一：能直接播就先播，解析只作为兜底。
-  //
-  // 这里刻意不再加 `_probe`：探测本身要 4 秒连接 + 6 秒响应，等于把「先解析」
-  // 换成了「先探测」，一样是开播前多等一截。真放不出来播放器会立刻报错，
-  // 那时再走下面的重新解析，比开播前一律探测快得多。
+  // 例外：TikTok 条目如果连时长都没有（早期导入的 0 / 几百毫秒），这条地址
+  // 是谁的就无从校验——2026-12-12 用户报的「默认就播错、还不给重试按钮」正是
+  // 这种条目。这类强制走一次重解析：既按条目 id 取地址，也把真实时长学回来。
   // 播放用的 UA：TikTok 一律 App UA（长期地址和 CDN 直链都认它），
   // 抖音用网页 UA。解析（resolvePlayUrl）仍用网页 UA，那是开网页抓地址，
   // 两者不能混。
   final playUa = playbackUserAgentFor(platform);
-  if (fresh && video.playUrl.isNotEmpty) {
+  final bool legacyUnverifiable = platform == ShortVideoPlatform.tiktok &&
+      video.durationMs <= 1000;
+  if (fresh && video.playUrl.isNotEmpty && !legacyUnverifiable) {
     ShortVideoPlayStats.noteNetwork(
       video.key,
       tiktok: platform == ShortVideoPlatform.tiktok,
@@ -316,6 +313,16 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       userAgent: platform.userAgent,
     );
     if (resolved != null) {
+      if (_resolvedIsOtherVideo(video, resolved)) {
+        ShortVideoWeb.lastPlayUrlError = 'mismatch';
+        DiagProbe.event('resolve-duration-mismatch', <String, Object?>{
+          'key': video.key,
+          'declaredMs': video.durationMs,
+          'resolvedMs': resolved.durationMs,
+          'kind': 'tiktok-relink',
+        });
+        return null;
+      }
       // 交给播放器之前先确认这台设备真能从这条地址取到字节（iPad 黑屏的
       // 典型是 0 字节；顺便挑出能出流的那套 UA）。
       final egressUa = await _egressUa(resolved.url, platform, cookie);
@@ -422,6 +429,17 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       userAgent: platform.userAgent,
     );
     if (resolved != null && resolved.url.isNotEmpty) {
+      if (platform == ShortVideoPlatform.tiktok &&
+          _resolvedIsOtherVideo(video, resolved)) {
+        ShortVideoWeb.lastPlayUrlError = 'mismatch';
+        DiagProbe.event('resolve-duration-mismatch', <String, Object?>{
+          'key': video.key,
+          'declaredMs': video.durationMs,
+          'resolvedMs': resolved.durationMs,
+          'kind': 'relink-last',
+        });
+        return null;
+      }
       // TikTok 这条兜底同样要看出流：手机能播、iPad 黑屏的差别就在这里。
       var finalUa = playUa;
       if (platform == ShortVideoPlatform.tiktok) {
@@ -462,6 +480,20 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   return null;
 }
 
+/// 解析回来的这条流，时长跟条目声明的差太多 → 它不是这条视频。
+///
+/// 2026-12-12 用户复测：有的条目「默认就错、连重试按钮都不给」——因为它被
+/// 当成解析成功直接播了。这里在**交给播放器之前**用时长先卡一道：差
+/// > max(3s, 20%) 就当作没解析出来（判未解析），绝不播别人的。
+bool _resolvedIsOtherVideo(ShortVideo video, ShortVideoResolved resolved) {
+  final declared = video.durationMs;
+  final actual = resolved.durationMs;
+  if (declared <= 0 || actual <= 0) return false;
+  final diff = (actual - declared).abs();
+  final tol = declared * 20 ~/ 100 > 3000 ? declared * 20 ~/ 100 : 3000;
+  return diff > tol;
+}
+
 /// 把刚解析出来的直链和它的有效期写回收藏条目。
 ///
 /// 不写回的话，每次播放都要重新开一次离屏网页解析（6S 上一条要几秒），
@@ -485,6 +517,11 @@ void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
     list[i] = list[i].copyWith(
       playUrl: resolved.url,
       playExpiresAt: resolved.expiresAt,
+      // 条目自己没有时长（早期导入的 0 / 几百毫秒）时，把解析回来的真实时长
+      // 学回去：下一次起播的「时长归属校验」就有依据，能挡住串台。
+      durationMs: (list[i].durationMs <= 1000 && resolved.durationMs > 1000)
+          ? resolved.durationMs
+          : null,
     );
     changed = true;
     break;

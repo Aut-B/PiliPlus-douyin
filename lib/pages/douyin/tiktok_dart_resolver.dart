@@ -331,6 +331,10 @@ abstract final class TikTokDartResolver {
   /// `@i/video/<id>` 页里除了本条，常还嵌推荐流；整页取第一个 `playAddr`
   /// 就是推荐第一条。这里按 `"id":"<videoId>"` 起截一段（到下一个 `"id":`），
   /// 取不到就返回 null——宁可判「未解析」，也不播别人的。
+  /// 公开入口：[web.dart] 的网页兜底也要按 id 裁窗口。
+  static String? scopeToId(String text, String videoId) =>
+      _scopeToId(text, videoId);
+
   static String? _scopeToId(String text, String videoId) {
     if (videoId.isEmpty) return null;
     final needles = <String>[

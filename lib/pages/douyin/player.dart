@@ -4,6 +4,7 @@ import 'dart:io' show File, Platform;
 import 'package:PiliPlus/common/widgets/player_bar.dart';
 import 'package:PiliPlus/common/widgets/progress_bar/audio_video_progress_bar.dart';
 import 'package:PiliPlus/models_new/video/video_detail/page.dart' show Part;
+import 'package:PiliPlus/pages/douyin/cache.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
@@ -2311,6 +2312,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       'source': _openSource,
     });
     ShortVideoWeb.clearPlayUrlCache(video);
+    // 关键：本地缓存文件也是按条目 key 存的。如果当初把「别人的片子」缓存
+    // 到了这个 key 上，光清解析缓存没用——重试还是先命中这个本地文件，
+    // 于是「重解析出来一点没变」。必须连本地文件一起删。
+    await ShortVideoMediaCache.remove(video);
     final platform = ShortVideoPlatform.fromId(video.platform);
     if (platform != null) {
       final list = ShortVideoRepo.load(platform);
@@ -3064,6 +3069,8 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         return '解析超时（等了 15 秒仍没拿到可播地址），稍后重试';
       case 'egress':
         return '这条地址在这台设备上取不到数据（CDN 不出流），换网络或换设备再试';
+      case 'mismatch':
+        return '解析出来的视频跟你点的不一致（时长不符），已丢弃。点「重试解析」再取一次';
       default:
         return '解析不出播放地址';
     }
@@ -4924,6 +4931,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final hadUrl = video?.playUrl.isNotEmpty ?? false;
     if (video != null) {
       ShortVideoWeb.clearPlayUrlCache(video);
+      // 本地缓存文件也要删：否则重试会先命中那个「别人的片子」的本地文件，
+      // 解析结果根本没机会生效（用户说的「重解析一点没变」就是这个）。
+      await ShortVideoMediaCache.remove(video);
     }
     DiagProbe.event('retry-resolve', <String, Object?>{
       'index': _index,
