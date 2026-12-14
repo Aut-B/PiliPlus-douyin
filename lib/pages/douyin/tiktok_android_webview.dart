@@ -6,6 +6,7 @@ import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/tiktok_dart_resolver.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart' as web;
 
 /// 安卓侧 TikTok 取流：真 WebView（Kotlin 通道 `piliplus/tiktok_web`）。
 ///
@@ -56,6 +57,85 @@ abstract final class TikTokAndroidWebView {
       return null;
     } catch (_) {
       return null;
+    }
+  }
+
+
+  /// 读页面结构化 JSON 的 JS：优先 universal data，其次 SIGI_STATE。
+  static const String _readScript =
+      "(function(){try{var s=window.__UNIVERSAL_DATA_FOR_REHYDRATION__;"
+      "if(s){return JSON.stringify(s);}"
+      "var e=document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__');"
+      "if(e){return e.textContent||'';}"
+      "var g=window.SIGI_STATE;if(g){return JSON.stringify(g);}"
+      "return '';}catch(err){return '';}})()";
+
+  /// 主路径：flutter_inappwebview 的 Headless WebView 打开视频页。
+  ///
+  /// 相比自写 Kotlin WebView，这条路用的是项目已在用、久经使用的插件：设置项、
+  /// CookieManager、JS 求值都与「打开网页登录」同一个实现，风险最低。
+  /// 页面加载完连读三次（脚本可能延迟填充），命中条目 id 才返回。
+  static Future<ShortVideoResolved?> resolveHeadless(
+    String videoId, {
+    String userAgent = '',
+  }) async {
+    if (videoId.isEmpty) return null;
+    final completer = Completer<String?>();
+    web.HeadlessInAppWebView? headless;
+    try {
+      headless = web.HeadlessInAppWebView(
+        initialUrlRequest: web.URLRequest(
+          url: web.WebUri('https://www.tiktok.com/@i/video/$videoId'),
+        ),
+        initialSettings: web.InAppWebViewSettings(
+          userAgent: userAgent,
+          javaScriptEnabled: true,
+          domStorageEnabled: true,
+          isInspectable: false,
+        ),
+        onLoadStop: (controller, _) async {
+          if (completer.isCompleted) return;
+          for (var attempt = 0; attempt < 3; attempt++) {
+            try {
+              final raw = await controller.evaluateJavascript(
+                source: _readScript,
+              );
+              final text = raw?.toString() ?? '';
+              if (text.isNotEmpty && text.contains(videoId)) {
+                if (!completer.isCompleted) completer.complete(text);
+                return;
+              }
+            } catch (_) {}
+            await Future<void>.delayed(const Duration(milliseconds: 1200));
+          }
+          if (!completer.isCompleted) completer.complete(null);
+        },
+      );
+      await headless!.run();
+      final text = await completer.future.timeout(
+        const Duration(seconds: 22),
+        onTimeout: () => null,
+      );
+      if (text == null || text.isEmpty) {
+        DiagProbe.event('android-headless-miss', <String, Object?>{
+          'videoId': videoId,
+        });
+        return null;
+      }
+      final resolved = TikTokDartResolver.pickItemByJson(text, videoId);
+      DiagProbe.event('android-headless-resolve', <String, Object?>{
+        'videoId': videoId,
+        'pageBytes': text.length,
+        'hit': resolved != null,
+        'host': resolved == null ? '' : (Uri.tryParse(resolved.url)?.host ?? ''),
+      });
+      return resolved;
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        await headless?.dispose();
+      } catch (_) {}
     }
   }
 

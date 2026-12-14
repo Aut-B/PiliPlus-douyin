@@ -563,7 +563,13 @@ abstract final class ShortVideoWeb {
     // 安卓优先走真 WebView：系统 CookieManager 带登录态，页面结构化 JSON 里
     // 按 id 挑对象；纯 Dart 抓页面在安卓拿不到 cookie（只有壳页）。
     if (TikTokAndroidWebView.supported) {
-      final viaWebView = await TikTokAndroidWebView.resolve(
+      // 先 headless inappwebview（插件已在本项目长期使用，最稳），
+      // 再自写 Kotlin 通道兜底。
+      var viaWebView = await TikTokAndroidWebView.resolveHeadless(
+        videoId,
+        userAgent: ShortVideoPlatform.tiktok.mobileUserAgent,
+      );
+      viaWebView ??= await TikTokAndroidWebView.resolve(
         videoId,
         userAgent: ShortVideoPlatform.tiktok.mobileUserAgent,
       );
