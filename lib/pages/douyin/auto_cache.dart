@@ -178,12 +178,29 @@ abstract final class ShortVideoAutoCache {
       platform.cookieDomainNeedle,
     );
     final stable = stableUrls(video, quality: stableQualityForCurrentDevice());
-    final urls = <String>[
+    var urls = <String>[
       // TikTok 的长期地址优先；签名直链兜底。
       if (platform == ShortVideoPlatform.tiktok) ...stable,
       if (video.playUrl.isNotEmpty) video.playUrl,
       if (platform != ShortVideoPlatform.tiktok) ...stable,
     ];
+    // TikTok 现在没有长期地址、库存地址又被清过一次，列表会空。
+    // 先按条目 id 解析一条（verified 才用），否则「缓存 TikTok」永远 0 条。
+    if (urls.isEmpty && video.resolveId.isNotEmpty) {
+      final resolved = await ShortVideoWeb.resolvePlayUrl(
+        platformId: platform.id,
+        videoId: video.resolveId,
+        userAgent: platform.userAgent,
+      );
+      if (resolved != null && resolved.verified && resolved.url.isNotEmpty) {
+        urls = <String>[resolved.url];
+      }
+    }
+    if (urls.isEmpty) {
+      _bump(video.key);
+      _errors[video.key] = 'no-verified-url';
+      return const ShortVideoDownload(error: '还没解析出可播地址，点开这条播一次即可缓存');
+    }
     final result = await ShortVideoMediaCache.download(
       video,
       urls: urls,
