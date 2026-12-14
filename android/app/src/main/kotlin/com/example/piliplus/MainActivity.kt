@@ -33,6 +33,10 @@ class MainActivity : AudioServiceActivity() {
         // 171: 安卓诊断导出落公共目录 Download/PiliPlus/——App 私有目录普通文件
         // 管理器打不开、用户取不出，这里复制一份到公共下载目录，用户能直接在
         // 「文件管理 → Download/PiliPlus」找到并发出来。
+        // 安卓 TikTok 取流通道：真 WebView + 系统 CookieManager + 结构化页面 JSON。
+        // 没有它的话 cookieHeader() 在安卓抛 MissingPluginException，TikTok 只回壳页。
+        TikTokWeb.register(this, flutterEngine.dartExecutor.binaryMessenger)
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pili/diag")
             .setMethodCallHandler { call, result ->
                 if (call.method == "saveToDownloads") {

@@ -6,6 +6,7 @@ import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
 import 'package:PiliPlus/pages/douyin/repo.dart';
+import 'package:PiliPlus/pages/douyin/tiktok_android_webview.dart';
 import 'package:PiliPlus/pages/douyin/tiktok_dart_resolver.dart';
 import 'package:PiliPlus/pages/douyin/web_page.dart';
 import 'package:flutter/services.dart';
@@ -155,6 +156,11 @@ abstract final class ShortVideoWeb {
       }
       return header;
     } catch (_) {
+      // 安卓没有原生通道：退回系统 CookieManager（Kotlin 通道 / inappwebview
+      // 的登录态都落在同一份 android.webkit.CookieManager 里）。
+      if (TikTokAndroidWebView.supported) {
+        return TikTokAndroidWebView.cookie(domain);
+      }
       return '';
     }
   }
@@ -554,6 +560,19 @@ abstract final class ShortVideoWeb {
     required String cacheKey,
     required bool force,
   }) async {
+    // 安卓优先走真 WebView：系统 CookieManager 带登录态，页面结构化 JSON 里
+    // 按 id 挑对象；纯 Dart 抓页面在安卓拿不到 cookie（只有壳页）。
+    if (TikTokAndroidWebView.supported) {
+      final viaWebView = await TikTokAndroidWebView.resolve(
+        videoId,
+        userAgent: ShortVideoPlatform.tiktok.mobileUserAgent,
+      );
+      if (viaWebView != null && viaWebView.url.isNotEmpty) {
+        _playUrlCache[cacheKey] = viaWebView;
+        _playUrlAt[cacheKey] = DateTime.now();
+        return viaWebView;
+      }
+    }
     var cookie = '';
     try {
       cookie = await cookieHeader(ShortVideoPlatform.tiktok.cookieDomainNeedle);
