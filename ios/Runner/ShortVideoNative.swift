@@ -1851,9 +1851,21 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
          let text = String(data: data, encoding: .utf8) {
         // TikTok 必须先把响应裁到「属于这条 id」的对象再取地址，
         // 否则拿到的是推荐流里第一条别人的视频（2026-12-10 iPad 实测）。
-        let scoped: String? = self.platform == "tiktok"
+        if self.platform == "tiktok" {
+          if let jp = ShortVideoPlayResolver.pickItemJSON(text, self.videoId) {
+            picked = jp
+            foundMeta = ShortVideoPlayResolver.parseMeta(
+              text,
+              platform: self.platform
+            )
+            if jp.source.hasPrefix("json") { foundMeta.idVerified = true }
+          }
+        }
+        let scopeNeeded = self.platform == "tiktok"
+          && picked == nil
+        let scoped: String? = scopeNeeded
           ? ShortVideoPlayResolver.scopedToId(text, self.videoId)
-          : text
+          : (self.platform == "tiktok" ? nil : text)
         if let scoped = scoped {
           picked = ShortVideoPlayResolver.pickDetailed(scoped)
           foundMeta = ShortVideoPlayResolver.parseMeta(
@@ -2276,12 +2288,21 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     // 第一个 play_addr 属于第一条推荐，不是用户点的那条。这里先按 id 裁窗口，
     // 裁不到就直接丢掉这份响应（宁可判「未解析」，也不播别人的）。
     var body = text
+    // TikTok：先按「结构化 JSON + 条目 id」挑对象（2026-12-14 起的主路径）。
+    // 文本窗口裁剪只留作兜底——因为对象里 author/music 也带 "id"，窗口常被
+    // 提前截断，取不到 video.playAddr，这就是「偶尔对、多数错」的算法根因。
+    var jsonPick: (url: String, source: String)?
     if self.platform == "tiktok", !self.videoId.isEmpty {
-      guard let scoped = ShortVideoPlayResolver.scopedToId(text, self.videoId) else {
-        return
+      if let jp = ShortVideoPlayResolver.pickItemJSON(text, self.videoId) {
+        jsonPick = jp
+      } else {
+        guard let scoped = ShortVideoPlayResolver.scopedToId(text, self.videoId) else {
+          return
+        }
+        body = scoped
       }
-      body = scoped
     }
+    let jsonPickFinal = jsonPick
     // 144 的 main-stack 抓到：这里在**主线程**对整段（可达 60 万字符）网页文本做
     // parseMeta/pick，内部 split 全量切分，6S 上单次可达 5.3 秒，把主线程直接堵死
     // （画面/滑动全卡）。改成在后台线程解析，只在主线程回写状态/finish。
@@ -2294,10 +2315,11 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
       guard let self else { return }
       PipTrace.setPhase("play-parse")
       let parsedMeta = ShortVideoPlayResolver.parseMeta(body, platform: platform)
-      let picked = ShortVideoPlayResolver.pickDetailed(body)
+      let picked = jsonPickFinal ?? ShortVideoPlayResolver.pickDetailed(body)
       let pickedURL = picked?.url
       let pickedSource = picked?.source ?? "none"
       let pickedVerified = pickedSource.hasPrefix("bound")
+        || pickedSource.hasPrefix("json")
       let pageBytes = body.utf8.count
       let pickedURI = ShortVideoPlayResolver.pickPlayURI(body)
       let lower = body.lowercased()
@@ -2776,6 +2798,64 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
   /// 在页面 JSON 里挑一条能直接下的地址：优先 play_addr.url_list。
   static func pick(_ text: String) -> String? {
     pickDetailed(text)?.url
+  }
+
+  /// 结构化取对象：把响应体当 JSON 解析，递归找 `id/awemeId/itemId == 期望 id`
+  /// 的那个 item，再从 `video.playAddr` / `play_addr.url_list` /
+  /// `bitrateInfo[].PlayAddr.UrlList` 取播放地址。
+  ///
+  /// 这是 2026-12-14 起 TikTok 的主路径：不再在整页文本里按 `"id":"<id>"`
+  /// 截窗口（作者/音乐对象也带 `"id"`，窗口会被提前截断 → 取不到或取错）。
+  static func pickItemJSON(
+    _ text: String,
+    _ expectedId: String
+  ) -> (url: String, source: String)? {
+    guard !expectedId.isEmpty,
+          let data = text.data(using: .utf8),
+          let root = try? JSONSerialization.jsonObject(
+            with: data,
+            options: [.fragmentsAllowed]
+          ) else { return nil }
+    var found: [String: Any]?
+    func walk(_ node: Any) {
+      if found != nil { return }
+      if let dict = node as? [String: Any] {
+        for key in ["id", "awemeId", "aweme_id", "itemId", "item_id"] {
+          if let v = dict[key] as? String, v == expectedId {
+            found = dict
+            return
+          }
+        }
+        for v in dict.values { walk(v) }
+      } else if let arr = node as? [Any] {
+        for v in arr { walk(v) }
+      }
+    }
+    walk(root)
+    guard let item = found,
+          let video = item["video"] as? [String: Any] else { return nil }
+    func firstHTTP(_ any: Any?) -> String? {
+      if let s = any as? String { return s.hasPrefix("http") ? s : nil }
+      if let l = any as? [Any] {
+        for e in l { if let s = e as? String, s.hasPrefix("http") { return s } }
+      }
+      if let d = any as? [String: Any] {
+        if let u = firstHTTP(d["UrlList"] ?? d["urlList"] ?? d["url_list"]) {
+          return u
+        }
+      }
+      return nil
+    }
+    if let u = firstHTTP(video["playAddr"]) { return (u, "json-camel") }
+    if let u = firstHTTP(video["play_addr"]) { return (u, "json-snake") }
+    if let bits = video["bitrateInfo"] as? [Any] {
+      for b in bits {
+        if let d = b as? [String: Any], let u = firstHTTP(d["PlayAddr"]) {
+          return (u, "json-bitrate")
+        }
+      }
+    }
+    return nil
   }
 
   /// 命中来源（snake / camel / cdn）一并返回，供诊断日志标注走了哪条路径。

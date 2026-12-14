@@ -209,7 +209,13 @@ abstract final class TikTokDartResolver {
       } else {
         // 和原生侧同一条规矩：只从「属于这条 id」的对象里取，避免拿到推荐流
         // 第一条别人的视频（2026-12-10 iPad 实测：重解析多少次都是同一支错片）。
-        final scoped = _scopeToId(text, videoId);
+        // 先走结构化 JSON（按 id 挑对象）；拿不到再退回按 id 裁文本窗口。
+        final byJson = pickItemByJson(text, videoId);
+        if (byJson != null) {
+          resolved = byJson;
+          reason = 'ok';
+        }
+        final scoped = byJson != null ? null : _scopeToId(text, videoId);
         final playAddr = scoped == null ? null : _pickPlayAddr(scoped);
         if (playAddr != null && scoped != null) {
           resolved = ShortVideoResolved(
@@ -342,6 +348,116 @@ abstract final class TikTokDartResolver {
   /// `@i/video/<id>` 页里除了本条，常还嵌推荐流；整页取第一个 `playAddr`
   /// 就是推荐第一条。这里按 `"id":"<videoId>"` 起截一段（到下一个 `"id":`），
   /// 取不到就返回 null——宁可判「未解析」，也不播别人的。
+  /// 结构化取对象：把响应体当 JSON 解析，递归找 `id/awemeId/itemId == videoId`
+  /// 的那个 item，再从它的 `video.playAddr` / `play_addr.url_list` /
+  /// `bitrateInfo[].PlayAddr.UrlList` 里取地址。
+  ///
+  /// 为什么不再用「按 `"id":"<id>"` 往后截 2 万字符」：对象里 `author`、`music`
+  /// 各自也带 `"id"`，窗口常在 `video.playAddr` 之前就被切断——于是要么取不到、
+  /// 要么落到别处，「偶尔对、多数错」就是这么来的（2026-12-12/14 用户实测）。
+  ///
+  /// 解析不出 JSON（页面是 HTML 壳）就返回 null，由调用方判未解析。
+  static ShortVideoResolved? pickItemByJson(String body, String videoId) {
+    if (videoId.isEmpty) return null;
+    Object? root;
+    try {
+      root = jsonDecode(body);
+    } catch (_) {
+      return null;
+    }
+    Map<String, dynamic>? found;
+    void walk(Object? node) {
+      if (found != null) return;
+      if (node is Map) {
+        for (final k in const ['id', 'awemeId', 'aweme_id', 'itemId', 'item_id']) {
+          final v = node[k];
+          if (v is String && v == videoId) {
+            found = node.cast<String, dynamic>();
+            return;
+          }
+        }
+        for (final v in node.values) {
+          walk(v);
+        }
+      } else if (node is List) {
+        for (final v in node) {
+          walk(v);
+        }
+      }
+    }
+    walk(root);
+    final item = found;
+    if (item == null) return null;
+    final video = item['video'];
+    if (video is! Map) return null;
+    String? url;
+    // camelCase：playAddr 直接是字符串，或 {UrlList:[...]}
+    final camel = video['playAddr'];
+    if (camel is String && camel.startsWith('http')) {
+      url = camel;
+    } else if (camel is Map) {
+      final l = camel['UrlList'] ?? camel['urlList'];
+      if (l is List) {
+        url = l.whereType<String>().firstWhere(
+          (e) => e.startsWith('http'),
+          orElse: () => '',
+        );
+      }
+    }
+    // snake_case：play_addr.url_list
+    url ??= () {
+      final p = video['play_addr'];
+      if (p is Map) {
+        final l = p['url_list'];
+        if (l is List) {
+          return l.whereType<String>().firstWhere(
+            (e) => e.startsWith('http'),
+            orElse: () => '',
+          );
+        }
+      }
+      return null;
+    }();
+    // bitrateInfo[].PlayAddr.UrlList
+    if (url == null || url.isEmpty) {
+      final bits = video['bitrateInfo'];
+      if (bits is List) {
+        for (final b in bits) {
+          if (b is! Map) continue;
+          final pa = b['PlayAddr'];
+          if (pa is! Map) continue;
+          final l = pa['UrlList'];
+          if (l is List) {
+            final u = l.whereType<String>().firstWhere(
+              (e) => e.startsWith('http'),
+              orElse: () => '',
+            );
+            if (u.isNotEmpty) {
+              url = u;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (url == null || url.isEmpty) return null;
+    final author = item['author'];
+    final dur = video['duration'];
+    return ShortVideoResolved(
+      url: url,
+      title: '${item['desc'] ?? ''}',
+      author: author is Map
+          ? '${author['nickname'] ?? author['uniqueId'] ?? ''}'
+          : '',
+      cover: ShortVideo.thumbnailCover(
+        '${(video['cover'] is Map) ? ((video['cover'] as Map)['url_list'] is List ? ((video['cover'] as Map)['url_list'] as List).firstWhere((e) => e is String && e.startsWith('http'), orElse: () => '') : '') : (video['cover'] ?? '')}',
+      ),
+      durationMs: dur is num ? dur.toInt() : 0,
+      expiresAt: _expiresAt(url),
+      verified: true,
+    );
+  }
+
   /// 公开入口：[web.dart] 的网页兜底也要按 id 裁窗口。
   static String? scopeToId(String text, String videoId) =>
       _scopeToId(text, videoId);

@@ -224,13 +224,61 @@ abstract final class ShortVideoMediaCache {
     return _existingPath(video);
   }
 
+  /// 缓存文件旁边的 sidecar：记这条文件是「哪一条视频、是否 id 校验过」。
+  ///
+  /// 2026-12-14 用户实测「缓存的也是错的」：老版本可能把别人的片子缓存到了
+  /// 这个 key 上，光看文件存在无法分辨。落 sidecar 之后，命中缓存前先核对
+  /// videoId，不一致就删掉重下——不再让错片永久播放。
+  static File _sidecarFor(File file) => File('${file.path}.json');
+
+  static Future<void> _writeSidecar(File file, ShortVideo video) async {
+    try {
+      await _sidecarFor(file).writeAsString(
+        '{"videoId":"${video.resolveId}","key":"${video.key}",'
+        '"verified":true,"at":${DateTime.now().millisecondsSinceEpoch}}',
+      );
+    } catch (_) {}
+  }
+
+  static Future<bool> _sidecarMatches(File file, ShortVideo video) async {
+    try {
+      final side = _sidecarFor(file);
+      if (!await side.exists()) return false;
+      final raw = await side.readAsString();
+      return raw.contains('"videoId":"${video.resolveId}"');
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<String?> _existingPath(ShortVideo video) async {
     try {
       final file = await _fileFor(video);
       if (!await file.exists()) return null;
       if (await file.length() <= 0) {
         await file.delete();
+        try {
+          await _sidecarFor(file).delete();
+        } catch (_) {}
         return null;
+      }
+      // TikTok 的缓存必须能证明「属于这一条」：sidecar 缺失或 id 不符，
+      // 一律删掉重解析（宁可多下一次，不播别人的片子）。
+      if (video.platform == 'tiktok') {
+        final ok = await _sidecarMatches(file, video);
+        if (!ok) {
+          DiagProbe.event('cache-sidecar-miss', <String, Object?>{
+            'key': video.key,
+            'videoId': video.resolveId,
+          });
+          try {
+            await file.delete();
+          } catch (_) {}
+          try {
+            await _sidecarFor(file).delete();
+          } catch (_) {}
+          return null;
+        }
       }
       return file.path;
     } catch (_) {
@@ -576,6 +624,12 @@ abstract final class ShortVideoMediaCache {
   /// 文件淘汰掉，调用方却把这条记成「已缓存」。这里串行等 prune 完成并复核
   /// [localPath]，文件不在了就明确返回失败。
   static Future<ShortVideoDownload> _settle(ShortVideo video) async {
+    // 先写 sidecar 再核对：TikTok 的 _existingPath 缺 sidecar 会判「不是这一条」
+    // 并删文件，顺序反了会把刚下好的缓存删掉。
+    try {
+      final file = await _fileFor(video);
+      if (await file.exists()) await _writeSidecar(file, video);
+    } catch (_) {}
     await _prune();
     final path = await _existingPath(video);
     if (path == null) {
