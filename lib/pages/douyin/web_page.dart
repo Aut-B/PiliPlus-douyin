@@ -120,6 +120,104 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   bool _loading = true;
   int _captured = 0;
 
+  /// 自动滚动驱动状态。
+  ///
+  /// 2026-12-16 用户实测：抓取要手动「滚到底」才触发收藏夹分页，抓不全还得人一直滑。
+  /// 这里在落到收藏夹页后自动按节奏滚动，直到接口不再产新条目 / 达上限。
+  /// 守 6S 低性能：每次只滚一屏多一点、间隔带抖动，绝不猛刷。
+  web.InAppWebViewController? _controller;
+  Timer? _scrollTimer;
+  final Stopwatch _scrollWatch = Stopwatch();
+  int _scrollSteps = 0;
+  int _idleTicks = 0;
+  int _lastIngestCount = 0;
+  bool _autoScrollRunning = false;
+  int _totalParsed = 0;
+  int _totalSkipped = 0;
+  String _summary = '';
+
+  static const int _maxScrollSteps = 90;
+  static const Duration _maxScrollTime = Duration(seconds: 210);
+  static const int _idleTicksToStop = 8;
+
+  void _startAutoScroll() {
+    if (_autoScrollRunning || _controller == null) return;
+    _autoScrollRunning = true;
+    _scrollWatch
+      ..reset()
+      ..start();
+    _scrollSteps = 0;
+    _idleTicks = 0;
+    _lastIngestCount = _captured;
+    // 每次抓取重新累计（入库/跳过/被拒），结束时报「解析 N / 入库 M / 跳过原因」。
+    ShortVideoWeb.resetIngestTotals();
+    _scrollTimer?.cancel();
+    _scrollTimer = Timer.periodic(const Duration(milliseconds: 1400), (
+      timer,
+    ) async {
+      final c = _controller;
+      if (c == null) {
+        timer.cancel();
+        return;
+      }
+      if (_scrollSteps >= _maxScrollSteps ||
+          _scrollWatch.elapsed > _maxScrollTime) {
+        _stopAutoScroll('达到上限');
+        return;
+      }
+      if (_captured == _lastIngestCount) {
+        _idleTicks++;
+      } else {
+        _idleTicks = 0;
+        _lastIngestCount = _captured;
+      }
+      if (_idleTicks >= _idleTicksToStop) {
+        _stopAutoScroll('没有新条目');
+        return;
+      }
+      _scrollSteps++;
+      // 每次滚一屏的 85%，避免跨过未渲染的内容；间隔已带 1.4s 节奏。
+      try {
+        await c.evaluateJavascript(
+          source: '(function(){window.scrollBy(0, Math.round(window.innerHeight*0.85));'
+              'return document.body.scrollHeight;})()',
+        );
+      } catch (_) {}
+    });
+  }
+
+  void _stopAutoScroll(String reason) {
+    _scrollTimer?.cancel();
+    _scrollTimer = null;
+    _scrollWatch.stop();
+    if (!_autoScrollRunning) return;
+    _autoScrollRunning = false;
+    final added = _captured;
+    final skipped = ShortVideoWeb.ingestSkippedTotal +
+        ShortVideoWeb.ingestRejectedTotal;
+    final msg = '解析结束（$reason）：入库 $added 条，跳过 $skipped 条，滚动 $_scrollSteps 次';
+    DiagProbe.event('auto-scroll-done', <String, Object?>{
+      'reason': reason,
+      'added': added,
+      'skipped': skipped,
+      'steps': _scrollSteps,
+      'elapsedMs': _scrollWatch.elapsedMilliseconds,
+      'parsedResponses': _totalParsed,
+    });
+    if (mounted) {
+      setState(() => _summary = msg);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg), duration: const Duration(seconds: 6)),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollTimer?.cancel();
+    super.dispose();
+  }
+
   String get _startUrl => widget.loginFirst
       ? widget.platform.loginFallbackUrl
       : widget.platform.homeUrl;
@@ -130,11 +228,14 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
       appBar: AppBar(
         title: Text('${widget.platform.album} · 登录与抓取'),
         actions: [
-          if (_captured > 0)
+          if (_captured > 0 || _summary.isNotEmpty)
             Center(
               child: Padding(
                 padding: const EdgeInsets.only(right: 12),
-                child: Text('已抓 $_captured 条'),
+                child: Text(
+                  _summary.isNotEmpty ? _summary : '已抓 $_captured 条',
+                  style: const TextStyle(fontSize: 12),
+                ),
               ),
             ),
           IconButton(
@@ -193,6 +294,11 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               await controller.evaluateJavascript(
                 source: _hookScript(widget.platform),
               );
+              _controller = controller;
+              // 已落在收藏夹页 → 自动按节奏滚动，直到没有新条目或到上限。
+              if (onFavorites) {
+                _startAutoScroll();
+              }
             },
             onConsoleMessage: (controller, msg) {
               // hook 脚本通过 console 把抓到的 body 回传，避免依赖原生通道。

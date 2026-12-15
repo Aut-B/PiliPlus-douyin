@@ -1151,6 +1151,17 @@ abstract final class ShortVideoWeb {
         u.contains('favorite_collection');
   }
 
+  /// 本次抓取的累计统计（供「共解析 / 入库 / 跳过」播报与诊断用）。
+  static int ingestAddedTotal = 0;
+  static int ingestSkippedTotal = 0;
+  static int ingestRejectedTotal = 0;
+
+  static void resetIngestTotals() {
+    ingestAddedTotal = 0;
+    ingestSkippedTotal = 0;
+    ingestRejectedTotal = 0;
+  }
+
   static int ingestCapturedBody({
     required String body,
     required ShortVideoPlatform platform,
@@ -1158,10 +1169,12 @@ abstract final class ShortVideoWeb {
   }) {
     if (body.isEmpty) return 0;
     if (!_isFavoritesSource(sourceUrl, platform)) {
+      ingestRejectedTotal++;
       DiagProbe.event('ingest-rejected-source', <String, Object?>{
         'platform': platform.id,
         'url': sourceUrl.length > 160 ? sourceUrl.substring(0, 160) : sourceUrl,
         'bytes': body.length,
+        'rejectedTotal': ingestRejectedTotal,
       });
       return 0;
     }
@@ -1174,11 +1187,16 @@ abstract final class ShortVideoWeb {
     );
     if (result.videos.isEmpty) return 0;
     ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...result.videos]);
+    ingestAddedTotal += result.videos.length;
+    ingestSkippedTotal += result.skipped;
     DiagProbe.event('ingest-captured', <String, Object?>{
       'platform': platform.id,
       'added': result.videos.length,
       'skipped': result.skipped,
       'sourceHost': Uri.tryParse(sourceUrl)?.host ?? '',
+      'addedTotal': ingestAddedTotal,
+      'skippedTotal': ingestSkippedTotal,
+      'rejectedTotal': ingestRejectedTotal,
     });
     return result.videos.length;
   }
