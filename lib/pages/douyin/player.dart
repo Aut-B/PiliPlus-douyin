@@ -4969,6 +4969,21 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
                 onPressed: () => unawaited(_next(source: 'next')),
                 child: const Text('下一条'),
               ),
+              // 安卓的关键入口：在这里直接去网页登录 TikTok。
+              // 没有登录态 → 页面只回壳 → 既播不了也缓存不了。
+              if (_current.short != null) ...[
+                TextButton(
+                  onPressed: () {
+                    final platform = ShortVideoPlatform.fromId(
+                      _current.short?.platform ?? '',
+                    );
+                    if (platform != null) {
+                      unawaited(_openLoginWeb(platform));
+                    }
+                  },
+                  child: const Text('登录网页'),
+                ),
+              ],
             ],
           ),
         ),

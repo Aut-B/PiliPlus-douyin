@@ -15,7 +15,9 @@ import 'package:PiliPlus/pages/douyin/rootscan_view.dart';
 import 'package:PiliPlus/pages/douyin/unified_favorites.dart';
 import 'package:PiliPlus/pages/douyin/web.dart';
 import 'package:PiliPlus/pages/main/controller.dart';
-import 'package:flutter/foundation.dart' show clampDouble;
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show clampDouble, kIsWeb;
 import 'package:flutter/services.dart' show Clipboard;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
@@ -612,7 +614,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       // 登录入口。这类机型直接把登录页放在第一屏；其它机型仍进首页，
       // 需要登录时点右上角。
       await ShortVideoPerf.ensureProbed();
-      final loginFirst = ShortVideoPerf.lowMemory;
+      // 安卓没有 WKWebView 那罐 cookie，纯 Dart 抓页面永远是壳页；
+      // 必须先在可见 WebView 里登录一次 TikTok。所以安卓一律直接落登录页。
+      final loginFirst =
+          ShortVideoPerf.lowMemory || (!kIsWeb && Platform.isAndroid);
       // 把本地已有条数带下去：抓够这么多就不再无限滚动翻旧数据。
       await ShortVideoWeb.open(
         platform,

@@ -35,8 +35,37 @@ object TikTokWeb {
                 "login" -> login(activity, call, result)
                 "cookie" -> {
                     val domain = call.argument<String>("domain") ?: ""
-                    val raw = CookieManager.getInstance().getCookie("https://$domain") ?: ""
-                    result.success(raw)
+                    // CookieManager.getCookie(url) 只回「对该 URL 生效」的 cookie，
+                    // 而 TikTok 的会话是挂在 www.tiktok.com 上的。只查根域
+                    // https://tiktok.com 会拿到空串——这正是「安卓已登录却仍显示
+                    // 未登录、解析只回壳页」的一个坑。这里把常见主机都问一遍再合并。
+                    val hosts = mutableListOf(
+                        "https://www.$domain",
+                        "https://$domain",
+                        "https://m.$domain"
+                    )
+                    if (domain.contains("tiktok")) {
+                        hosts.add("https://www.tiktok.com")
+                        hosts.add("https://tiktok.com")
+                    }
+                    if (domain.contains("douyin")) {
+                        hosts.add("https://www.douyin.com")
+                        hosts.add("https://douyin.com")
+                    }
+                    val seen = mutableSetOf<String>()
+                    val parts = mutableListOf<String>()
+                    val manager = CookieManager.getInstance()
+                    for (host in hosts) {
+                        val raw = manager.getCookie(host) ?: ""
+                        for (pair in raw.split(";")) {
+                            val p = pair.trim()
+                            if (p.isEmpty()) continue
+                            val name = p.substringBefore("=")
+                            if (name.isEmpty() || !seen.add(name)) continue
+                            parts.add(p)
+                        }
+                    }
+                    result.success(parts.joinToString("; "))
                 }
                 else -> result.notImplemented()
             }
