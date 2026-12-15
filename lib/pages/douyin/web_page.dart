@@ -164,6 +164,32 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               // 用系统返回键退出，不一定点右上角那个勾。这里同步一次，保证
               // 播放/缓存链路拿到的是最新登录态。
               await _syncCookie();
+              // 登录完自动落到收藏夹页。
+              //
+              // 2026-12-15 用户实测：安卓解析「120 多条」但入库的十几条全不是
+              // 收藏夹里的视频——因为打开网页后停在推荐流（For You），hook 把
+              // 推荐流当收藏抓了。这里在已登录、且当前页面不是收藏夹时自动跳转。
+              final cur = url?.toString() ?? '';
+              final onFavorites =
+                  cur.contains('collection') || cur.contains('favorite');
+              if (!onFavorites) {
+                var hasCookie = false;
+                try {
+                  hasCookie = (await cookieHeaderFor(
+                        widget.platform.cookieDomainNeedle,
+                      ))
+                      .isNotEmpty;
+                } catch (_) {}
+                if (hasCookie && mounted) {
+                  await controller.loadUrl(
+                    urlRequest: web.URLRequest(
+                      url: web.WebUri(widget.platform.favoritesUrl),
+                      headers: {'User-Agent': widget.platform.userAgent},
+                    ),
+                  );
+                  return;
+                }
+              }
               await controller.evaluateJavascript(
                 source: _hookScript(widget.platform),
               );

@@ -1132,12 +1132,39 @@ abstract final class ShortVideoWeb {
   /// 与 iOS 原生走的是**同一个解析器**（[ShortVideoParser.parseIncremental]），
   /// 所以两端存下来的收藏结构完全一致，WebDAV 同步也能互通。
   /// 返回本次新增条数。
+  /// 收藏夹接口的特征：TikTok 是 `/api/favorite/item_list`，
+  /// 抖音是 `listcollection` / `collection`。
+  ///
+  /// 2026-12-15 用户实测：解析显示 120 多条，回列表只有十几条，而且**全都不是
+  /// 他收藏夹里的视频**。根因是 hook 只要响应体里带 playAddr 就回传——安卓打开
+  /// 网页后停在的是推荐流（For You），于是把推荐流前十几条当收藏入库了。
+  /// 现在只认收藏夹接口：来源 URL 不在白名单里就整段丢弃，并记
+  /// `ingest-rejected-source` 方便诊断核对。
+  static bool _isFavoritesSource(String url, ShortVideoPlatform platform) {
+    if (url.isEmpty) return false;
+    final u = url.toLowerCase();
+    if (platform == ShortVideoPlatform.tiktok) {
+      return u.contains('/api/favorite') || u.contains('/collection');
+    }
+    return u.contains('listcollection') ||
+        u.contains('collection') ||
+        u.contains('favorite_collection');
+  }
+
   static int ingestCapturedBody({
     required String body,
     required ShortVideoPlatform platform,
     String sourceUrl = '',
   }) {
     if (body.isEmpty) return 0;
+    if (!_isFavoritesSource(sourceUrl, platform)) {
+      DiagProbe.event('ingest-rejected-source', <String, Object?>{
+        'platform': platform.id,
+        'url': sourceUrl.length > 160 ? sourceUrl.substring(0, 160) : sourceUrl,
+        'bytes': body.length,
+      });
+      return 0;
+    }
     final existing = ShortVideoRepo.load(platform);
     final knownKeys = existing.map((e) => e.key).toSet();
     final result = ShortVideoParser.parseIncremental(

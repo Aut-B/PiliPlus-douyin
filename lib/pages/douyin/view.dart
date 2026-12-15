@@ -240,7 +240,13 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     _status = _videos.isEmpty
         ? '还没有抓取到收藏，点下面「打开网页」登录后抓取'
         : '本地 ${_videos.length} 条';
-    WidgetsBinding.instance.addPostFrameCallback((_) => _autoSync());
+    // 不再「一进页面就自动 WebDAV 同步」。
+    //
+    // 2026-12-15 用户实测：解析入库后回到列表只剩十几条、而且不是收藏夹里的。
+    // 自动同步会在刚 ingest 之后立刻用远端快照合并本地，把刚抓到的条目冲掉，
+    // 剩下的全是远端那批旧的（也就解释了「重进多了十几条但还是错的」）。
+    // 同步改成用户主动点（或抓取完成后由抓取流程自己决定推不推）。
+    // WidgetsBinding.instance.addPostFrameCallback((_) => _autoSync());
   }
 
   /// 上滑累计正位移收起主界面导航栏和本页操作条，下滑再退回来；
