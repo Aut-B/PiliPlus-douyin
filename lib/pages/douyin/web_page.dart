@@ -222,6 +222,10 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
       ? widget.platform.loginFallbackUrl
       : widget.platform.homeUrl;
 
+  bool _isFavoritesApiPlatform() =>
+      widget.platform == ShortVideoPlatform.tiktok ||
+      widget.platform == ShortVideoPlatform.douyin;
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -250,51 +254,59 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
           web.InAppWebView(
             initialUrlRequest: web.URLRequest(
               url: web.WebUri(_startUrl),
-              headers: {'User-Agent': widget.platform.userAgent},
+              // 必须用**移动 UA**：platform.userAgent 是桌面 macOS UA，
+              // TikTok 在移动 WebView 里按桌面版渲染 → 主内容区直接出
+              // 「出错了 很抱歉！请稍后重试」（2026-12-16 用户截图实测）。
+              headers: {
+                'User-Agent': widget.platform.mobileUserAgent,
+                'Referer': widget.platform.referer,
+              },
             ),
             initialSettings: web.InAppWebViewSettings(
-              userAgent: widget.platform.userAgent,
+              userAgent: widget.platform.mobileUserAgent,
               javaScriptEnabled: true,
               mediaPlaybackRequiresUserGesture: false,
               thirdPartyCookiesEnabled: true,
               sharedCookiesEnabled: true,
+              domStorageEnabled: true,
+              allowFileAccess: true,
             ),
             onLoadStop: (controller, url) async {
               if (mounted) setState(() => _loading = false);
+              final cur = url?.toString() ?? '';
+              final onFavorites =
+                  cur.contains('collection') || cur.contains('favorite');
               // 每次页面加载完就把 cookie 同步到 Dart 侧：用户登录后可能直接
               // 用系统返回键退出，不一定点右上角那个勾。这里同步一次，保证
               // 播放/缓存链路拿到的是最新登录态。
               await _syncCookie();
-              // 登录完自动落到收藏夹页。
-              //
-              // 2026-12-15 用户实测：安卓解析「120 多条」但入库的十几条全不是
-              // 收藏夹里的视频——因为打开网页后停在推荐流（For You），hook 把
-              // 推荐流当收藏抓了。这里在已登录、且当前页面不是收藏夹时自动跳转。
-              final cur = url?.toString() ?? '';
-              final onFavorites =
-                  cur.contains('collection') || cur.contains('favorite');
-              if (!onFavorites) {
-                var hasCookie = false;
-                try {
-                  hasCookie = (await cookieHeaderFor(
-                        widget.platform.cookieDomainNeedle,
-                      ))
-                      .isNotEmpty;
-                } catch (_) {}
-                if (hasCookie && mounted) {
-                  await controller.loadUrl(
-                    urlRequest: web.URLRequest(
-                      url: web.WebUri(widget.platform.favoritesUrl),
-                      headers: {'User-Agent': widget.platform.userAgent},
-                    ),
-                  );
-                  return;
-                }
+              // 不再自动跳转页面（上一版会来回跳，导致「进不了解析页/进不到账号主页」）。
+              // 这里只做两件事：记录真实 URL + 登录态；若已登录就驱动收藏夹接口。
+              var cookieLen = 0;
+              try {
+                cookieLen = (await cookieHeaderFor(
+                      widget.platform.cookieDomainNeedle,
+                    ))
+                    .length;
+              } catch (_) {}
+              DiagProbe.event('web-page-state', <String, Object?>{
+                'platform': widget.platform.id,
+                'expectedFavoritesUrl': widget.platform.favoritesUrl,
+                'finalUrl': cur.length > 200 ? cur.substring(0, 200) : cur,
+                'cookieLen': cookieLen,
+                'isRoot': cur == widget.platform.homeUrl,
+              });
+              _controller = controller;
+              if (cookieLen > 0 && _isFavoritesApiPlatform()) {
+                // 已登录：直接驱动收藏夹接口（页面本身没有「收藏」tab，
+                // 只能靠 /api/favorite/item_list 这个接口拿数据）。
+                await controller.evaluateJavascript(
+                  source: 'window.__ppFavPump && window.__ppFavPump();',
+                );
               }
               await controller.evaluateJavascript(
                 source: _hookScript(widget.platform),
               );
-              _controller = controller;
               // 已落在收藏夹页 → 自动按节奏滚动，直到没有新条目或到上限。
               if (onFavorites) {
                 _startAutoScroll();
@@ -408,6 +420,38 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
       try { send(self.__ppUrl, self.responseText); } catch (e) {}
     });
     return os.apply(this, arguments);
+  };
+// 收藏夹接口驱动。
+  //
+  // TikTok 网页版**没有「收藏」tab**（@me 只有 Videos/Reposts/Likes），
+  // 所以「打开收藏夹页面再抓」这条路本质不成立——之前抓到的都是页面上
+  // 别的列表（推荐/本人视频），用户看到的「一堆不知道是什么的视频」就是它。
+  // 唯一能拿真收藏的路是接口：/api/favorite/item_list（同源、带登录 cookie）。
+  // 这里在页面上下文里自己翻页拉，游标递增直到 hasMore=false；
+  // 响应仍走 send() → console → Dart 白名单校验，只有该接口的响应会入库。
+  var favCursor = 0;
+  var favRunning = false;
+  window.__ppFavPump = function () {
+    if (favRunning) return;
+    favRunning = true;
+    favCursor = 0;
+    function step() {
+      var u = location.origin + '/api/favorite/item_list/?count=30&cursor=' + favCursor;
+      fetch(u, {credentials: 'include'}).then(function (r) {
+        return r.text().then(function (t) {
+          send(u, t);
+          var j = null;
+          try { j = JSON.parse(t); } catch (e) {}
+          if (j && j.hasMore) {
+            favCursor = j.cursor || 0;
+            setTimeout(step, 1500);
+          } else {
+            favRunning = false;
+          }
+        });
+      }).catch(function () { favRunning = false; });
+    }
+    step();
   };
 })();
 ''';

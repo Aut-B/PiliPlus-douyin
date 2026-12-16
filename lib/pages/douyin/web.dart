@@ -1155,11 +1155,30 @@ abstract final class ShortVideoWeb {
   static int ingestAddedTotal = 0;
   static int ingestSkippedTotal = 0;
   static int ingestRejectedTotal = 0;
+  static int ingestCrossPlatformTotal = 0;
+
+  /// 每个平台各入库多少 —— 诊断里一眼看出「tiktok 抓到没有、douyin 抓到没有」。
+  static final Map<String, int> ingestAddedByPlatform = <String, int>{};
 
   static void resetIngestTotals() {
     ingestAddedTotal = 0;
     ingestSkippedTotal = 0;
     ingestRejectedTotal = 0;
+    ingestCrossPlatformTotal = 0;
+    ingestAddedByPlatform.clear();
+  }
+
+  /// 页面实际来自哪个平台（按 host 判），用于挡住「tiktok 页面抓到抖音数据」
+  /// 这类跨桶写入。
+  static String _hostPlatform(String url) {
+    final host = (Uri.tryParse(url)?.host ?? '').toLowerCase();
+    if (host.contains('tiktok')) return 'tiktok';
+    if (host.contains('douyin') ||
+        host.contains('iesdouyin') ||
+        host.contains('snssdk')) {
+      return 'douyin';
+    }
+    return '';
   }
 
   static int ingestCapturedBody({
@@ -1168,6 +1187,19 @@ abstract final class ShortVideoWeb {
     String sourceUrl = '',
   }) {
     if (body.isEmpty) return 0;
+    // 跨平台响应一律不写：页面 host 与目标平台不符 → 记 rejected-crossplatform。
+    final hostPlatform = _hostPlatform(sourceUrl);
+    if (hostPlatform.isNotEmpty && hostPlatform != platform.id) {
+      ingestCrossPlatformTotal++;
+      DiagProbe.event('ingest-rejected-crossplatform', <String, Object?>{
+        'target': platform.id,
+        'hostPlatform': hostPlatform,
+        'url': sourceUrl.length > 160 ? sourceUrl.substring(0, 160) : sourceUrl,
+        'items': ShortVideoParser.countItems(body),
+        'total': ingestCrossPlatformTotal,
+      });
+      return 0;
+    }
     if (!_isFavoritesSource(sourceUrl, platform)) {
       final items = ShortVideoParser.countItems(body);
       ingestRejectedTotal += items;
@@ -1192,6 +1224,13 @@ abstract final class ShortVideoWeb {
     ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...result.videos]);
     ingestAddedTotal += result.videos.length;
     ingestSkippedTotal += result.skipped;
+    ingestAddedByPlatform[platform.id] =
+        (ingestAddedByPlatform[platform.id] ?? 0) + result.videos.length;
+    DiagProbe.event('${platform.id}-favorites', <String, Object?>{
+      'added': result.videos.length,
+      'addedSoFar': ingestAddedByPlatform[platform.id],
+      'skipped': result.skipped,
+    });
     // 逐条记 id：这份响应来自收藏夹接口，所以里面的条目就是收藏。
     // 用户要能「按 id 核对这确实是我收藏的那些」，这行就是证据。
     final verifiedIds = result.videos

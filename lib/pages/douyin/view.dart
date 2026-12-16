@@ -620,10 +620,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       // 登录入口。这类机型直接把登录页放在第一屏；其它机型仍进首页，
       // 需要登录时点右上角。
       await ShortVideoPerf.ensureProbed();
-      // 安卓没有 WKWebView 那罐 cookie，纯 Dart 抓页面永远是壳页；
-      // 必须先在可见 WebView 里登录一次 TikTok。所以安卓一律直接落登录页。
-      final loginFirst =
-          ShortVideoPerf.lowMemory || (!kIsWeb && Platform.isAndroid);
+      // 入口必须能正常打开：安卓也先走首页/收藏页，登录在页面里完成。
+      // （上一版强制 Android 直接落登录页，导致「进不了解析页/进不到账号主页」，
+      //  这是回归，已撤回。）
+      final loginFirst = ShortVideoPerf.lowMemory;
       // 把本地已有条数带下去：抓够这么多就不再无限滚动翻旧数据。
       await ShortVideoWeb.open(
         platform,
