@@ -1169,11 +1169,14 @@ abstract final class ShortVideoWeb {
   }) {
     if (body.isEmpty) return 0;
     if (!_isFavoritesSource(sourceUrl, platform)) {
-      ingestRejectedTotal++;
+      final items = ShortVideoParser.countItems(body);
+      ingestRejectedTotal += items;
       DiagProbe.event('ingest-rejected-source', <String, Object?>{
         'platform': platform.id,
         'url': sourceUrl.length > 160 ? sourceUrl.substring(0, 160) : sourceUrl,
         'bytes': body.length,
+        // 这份响应里有几条被丢掉了（不是收藏夹接口 → 一律不写库）。
+        'rejectedItems': items,
         'rejectedTotal': ingestRejectedTotal,
       });
       return 0;
@@ -1189,6 +1192,20 @@ abstract final class ShortVideoWeb {
     ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...result.videos]);
     ingestAddedTotal += result.videos.length;
     ingestSkippedTotal += result.skipped;
+    // 逐条记 id：这份响应来自收藏夹接口，所以里面的条目就是收藏。
+    // 用户要能「按 id 核对这确实是我收藏的那些」，这行就是证据。
+    final verifiedIds = result.videos
+        .take(200)
+        .map((v) => '${v.platform}:${v.id}')
+        .toList(growable: false);
+    DiagProbe.event('favorites-verified', <String, Object?>{
+      'platform': platform.id,
+      'count': result.videos.length,
+      'ids': verifiedIds,
+      'sourceUrl': sourceUrl.length > 160
+          ? sourceUrl.substring(0, 160)
+          : sourceUrl,
+    });
     DiagProbe.event('ingest-captured', <String, Object?>{
       'platform': platform.id,
       'added': result.videos.length,

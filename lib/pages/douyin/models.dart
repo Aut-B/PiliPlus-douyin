@@ -640,6 +640,21 @@ abstract final class ShortVideoParser {
   }
 
   /// 从响应对象里取出所有候选条目（不解析字段）。
+  /// 只数「顶层列表键」里的条目数（itemList / item_list / aweme_list）。
+  ///
+  /// 用于「这条响应是不是收藏夹」的核对：被白名单拒掉的响应，统计它里面
+  /// 有多少条，落 `rejected-not-favorite`，让人能对比"被丢了多少条不是收藏的"。
+  static int countItems(String body) {
+    if (body.length < 40) return 0;
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return 0;
+      return _itemMaps(decoded.cast<String, dynamic>()).length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   static List<Map<String, dynamic>> _itemMaps(Map<String, dynamic> root) {
     for (final key in const [
       'aweme_list',
