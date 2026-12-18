@@ -409,6 +409,12 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   function send(url, text) {
     if (!interesting(text)) return;
     try {
+      if (String(url).indexOf('/api/favorite') >= 0
+          || String(url).indexOf('collection') >= 0) {
+        window.__kumoneFavHit = true;
+      }
+    } catch (e) {}
+    try {
       console.log(PREFIX + JSON.stringify({url: String(url), body: text}));
     } catch (e) {}
   }

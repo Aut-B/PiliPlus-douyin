@@ -1334,6 +1334,13 @@ String hookJs(ShortVideoPlatform platform) {
   function post(url, text) {
     try {
       if (!interesting(text)) { return; }
+      // 页面自己发出了收藏接口请求 → 告诉 driver「已经命中」，别再重复点 tab。
+      try {
+        if (String(url).indexOf('/api/favorite') >= 0
+            || String(url).indexOf('collection') >= 0) {
+          window.__kumoneFavHit = true;
+        }
+      } catch (e) {}
       // 记下页面上累计见过多少条：驱动脚本靠它判断「是否已经抓够本地基线」。
       try {
         // 只数明确的视频 id 字段，避免把 "id": 之类的杂项算进去导致提前停止滚动。
@@ -1395,28 +1402,82 @@ String hookJs(ShortVideoPlatform platform) {
 /// 剩下的旧条目本地本来就有，没必要再滚。
 String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
   final titles = platform.tabTitles.map((e) => "'$e'").join(',');
-  return '''
+  return """
 (function () {
   if (window.__kumoneDriver) { return; }
   var TITLES = [$titles];
   var KNOWN = $knownCount;
   var idleRounds = 0;
   var lastHeight = 0;
+  var tries = 0;
+
+  function norm(s) {
+    return (s || '').replace(/[\s\u00a0]+/g, '').toLowerCase();
+  }
+  function hit(text) {
+    var t = norm(text).replace(/^[0-9]+/, '');
+    for (var i = 0; i < TITLES.length; i++) {
+      var n = norm(TITLES[i]);
+      if (!n) continue;
+      if (t === n || t.indexOf(n) === 0) return true;
+    }
+    return false;
+  }
+  function clickEl(el) {
+    try { el.scrollIntoView({block: 'center'}); } catch (e) {}
+    try { el.click(); } catch (e) {}
+    try {
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function (t) {
+        el.dispatchEvent(new MouseEvent(t, {bubbles: true, cancelable: true, view: window}));
+      });
+    } catch (e) {}
+    return true;
+  }
+  // 1) 属性直命中（TikTok/抖音 tab 常带 data-e2e / aria-label / href）
+  function clickByAttribute() {
+    var sels = [
+      '[data-e2e*="favor" i]',
+      '[data-e2e*="collection" i]',
+      '[aria-label*="favor" i]',
+      '[aria-label*="\u6536\u85cf"]',
+      'a[href*="favorite"]',
+      'a[href*="showTab=favor"]',
+      'a[href*="collection"]',
+      '[role="tab"]'
+    ];
+    for (var i = 0; i < sels.length; i++) {
+      var list = document.querySelectorAll(sels[i]);
+      for (var j = 0; j < list.length; j++) {
+        var el = list[j];
+        if (hit(el.textContent) || hit(el.getAttribute('aria-label') || '')) {
+          return clickEl(el);
+        }
+      }
+    }
+    return false;
+  }
+  // 2) 文本模糊：整页可点元素里找「收藏/Favorites」这类标签
+  function clickByText() {
+    var nodes = document.querySelectorAll('a,button,li,[role="tab"],div,span');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.children && el.children.length > 3) continue;
+      if (hit(el.textContent)) {
+        return clickEl(el);
+      }
+    }
+    return false;
+  }
+
   window.__kumoneDriver = setInterval(function () {
     try {
-      if (!window.__kumoneClickedTab) {
-        var nodes = document.querySelectorAll('div,span,a,li,button');
-        for (var i = 0; i < nodes.length; i++) {
-          var text = (nodes[i].textContent || '').trim();
-          for (var t = 0; t < TITLES.length; t++) {
-            if (text === TITLES[t]) {
-              nodes[i].click();
-              window.__kumoneClickedTab = true;
-              return;
-            }
-          }
+      tries++;
+      // 页面自己发出过收藏接口请求（hook 里置位）就不再点，避免反复跳。
+      if (!window.__kumoneFavHit) {
+        var clicked = clickByAttribute() || clickByText();
+        if (clicked) {
+          window.__kumoneClickedTab = true;
         }
-        return;
       }
       var height = document.body.scrollHeight;
       if (height === lastHeight) {
@@ -1425,13 +1486,11 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
         idleRounds = 0;
         lastHeight = height;
       }
-      // 滚不动了：已经到底，或者能拉的都拉完了。
-      if (idleRounds >= 4) {
+      if (idleRounds >= 6) {
         clearInterval(window.__kumoneDriver);
         window.__kumoneDriver = null;
         return;
       }
-      // 已经攒够本地基线那么多条、又连续两轮没有新的：就停，不再无谓地翻旧数据。
       if (KNOWN > 0 && window.__kumoneSeenCount >= KNOWN && idleRounds >= 2) {
         clearInterval(window.__kumoneDriver);
         window.__kumoneDriver = null;
@@ -1441,5 +1500,5 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
     } catch (e) {}
   }, 1200);
 })();
-''';
+""";
 }
