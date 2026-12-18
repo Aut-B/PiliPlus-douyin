@@ -298,10 +298,29 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               });
               _controller = controller;
               if (cookieLen > 0 && _isFavoritesApiPlatform()) {
-                // 已登录：直接驱动收藏夹接口（页面本身没有「收藏」tab，
-                // 只能靠 /api/favorite/item_list 这个接口拿数据）。
+                // 已登录：先落到「我的主页」，再由 driver 点开「收藏」tab。
+                //
+                // 关键（2026-12-18）：用户一直能在网页端点开收藏，说明页面
+                // 自己会用它的 msToken/X-Bogus 去调 /api/favorite/item_list。
+                // 我们自己裸 fetch 拿不到（200 + 0 字节），必须让**页面自己**
+                // 发这个请求，hook 才抓得到。所以在 @me 页注入 driver。
+                if (!cur.contains('/@') && !cur.contains('favorites')) {
+                  await controller.loadUrl(
+                    urlRequest: web.URLRequest(
+                      url: web.WebUri(widget.platform.favoritesUrl),
+                      headers: {
+                        'User-Agent': widget.platform.mobileUserAgent,
+                        'Referer': widget.platform.referer,
+                      },
+                    ),
+                  );
+                  return;
+                }
                 await controller.evaluateJavascript(
-                  source: 'window.__ppFavPump && window.__ppFavPump();',
+                  source: driverJs(
+                    widget.platform,
+                    knownCount: widget.knownCount,
+                  ),
                 );
               }
               await controller.evaluateJavascript(

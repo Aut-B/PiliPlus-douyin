@@ -1028,7 +1028,10 @@ extension ShortVideoWebViewController: WKScriptMessageHandler {
 
     guard let body = payload["body"] as? String else { return }
     received += 1
-    emit("payload", ["body": body])
+    // 必须把请求 URL 一起回传：Dart 侧靠它判「这条响应是不是收藏夹接口」，
+    // 只给 body 的话无法区分收藏列表和推荐流（2026-12-18 之前就是这样，
+    // 结果把推荐流当收藏入库）。
+    emit("payload", ["body": body, "url": payload["url"] as? String ?? ""])
     if collecting {
       statusLabel.text = "收到 \(received) 段数据…"
     }

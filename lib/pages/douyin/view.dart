@@ -668,8 +668,26 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     }
   }
 
-  void _ingest(String body) {
+  void _ingest(String body, String url) {
     _rawCount++;
+    // 只收「收藏夹接口」的响应。
+    //
+    // 2026-12-18 用户实测：iOS 端入库了一堆他没收藏过的视频。原因是这条
+    // 原生通路只把 body 传过来、没有 URL，任何带 playAddr 的响应都会被解析
+    // （含推荐流）。现在原生把 URL 一起回传，这里按接口白名单先闸一道。
+    if (!ShortVideoWeb.isFavoritesSource(url, platform)) {
+      ShortVideoWeb.ingestRejectedTotal +=
+          ShortVideoParser.countItems(body);
+      DiagProbe.event('ingest-rejected-source', <String, Object?>{
+        'platform': platform.id,
+        'url': url.length > 160 ? url.substring(0, 160) : url,
+        'bytes': body.length,
+        'rejectedItems': ShortVideoParser.countItems(body),
+        'rejectedTotal': ShortVideoWeb.ingestRejectedTotal,
+        'via': 'native',
+      });
+      return;
+    }
     // 命中的条目连字段都不解析；墓碑里的 key 也跳过，遵守「本地为准」，
     // 不会被平台重新抓回来。
     // 只让还缺封面的条目再解析一次：收藏列表先到时先入库，后面详情响应

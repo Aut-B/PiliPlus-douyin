@@ -25,7 +25,7 @@ abstract final class ShortVideoWeb {
   static bool _installed = false;
 
   /// 原生抓到一段 JSON。
-  static void Function(String body)? onPayload;
+  static void Function(String body, String url)? onPayload;
 
   /// 原生那边的状态文字（页面加载、抓取进度、错误）。
   static void Function(String text)? onStatus;
@@ -41,7 +41,10 @@ abstract final class ShortVideoWeb {
       switch (call.method) {
         case 'payload':
           if (args is Map && args['body'] is String) {
-            onPayload?.call(args['body'] as String);
+            onPayload?.call(
+              args['body'] as String,
+              (args['url'] as String?) ?? '',
+            );
           }
         case 'status':
           if (args is String) onStatus?.call(args);
@@ -1140,7 +1143,7 @@ abstract final class ShortVideoWeb {
   /// 网页后停在的是推荐流（For You），于是把推荐流前十几条当收藏入库了。
   /// 现在只认收藏夹接口：来源 URL 不在白名单里就整段丢弃，并记
   /// `ingest-rejected-source` 方便诊断核对。
-  static bool _isFavoritesSource(String url, ShortVideoPlatform platform) {
+  static bool isFavoritesSource(String url, ShortVideoPlatform platform) {
     if (url.isEmpty) return false;
     final u = url.toLowerCase();
     if (platform == ShortVideoPlatform.tiktok) {
@@ -1200,7 +1203,7 @@ abstract final class ShortVideoWeb {
       });
       return 0;
     }
-    if (!_isFavoritesSource(sourceUrl, platform)) {
+    if (!isFavoritesSource(sourceUrl, platform)) {
       final items = ShortVideoParser.countItems(body);
       ingestRejectedTotal += items;
       DiagProbe.event('ingest-rejected-source', <String, Object?>{
