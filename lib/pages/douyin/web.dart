@@ -46,6 +46,19 @@ abstract final class ShortVideoWeb {
               (args['url'] as String?) ?? '',
             );
           }
+        case 'favState':
+          // iOS 原生每 5 秒上报一次：href / 收藏 tab 候选数 / 是否命中收藏请求。
+          if (args is Map) {
+            DiagProbe.event('web-page-state', <String, Object?>{
+              'platform': 'tiktok',
+              'finalUrl': args['href'],
+              'favTabCandidates': args['cand'],
+              'favoritesHit': args['hit'],
+              'tabClicked': args['clicked'],
+              'seenCount': args['seen'],
+              'bodyTextHead': args['text'],
+            });
+          }
         case 'status':
           if (args is String) onStatus?.call(args);
         case 'closed':

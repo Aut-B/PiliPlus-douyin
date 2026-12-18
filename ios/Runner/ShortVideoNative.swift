@@ -923,6 +923,61 @@ final class ShortVideoWebViewController: UIViewController {
     beginCollecting()
   }
 
+  /// 每 5 秒上报一次「收藏 tab 到底点没点中、页面地址是什么」。
+  ///
+  /// 2026-12-18 的 6S 诊断里只有 `ingest-rejected-source`（全是 /api/notice/multi），
+  /// 没有一条收藏接口响应——但那是 229 的包，看不出 230 的 driver 有没有生效。
+  /// 这个探针把 href / 候选元素数 / 是否已命中收藏请求 直接落进诊断，
+  /// 以后一份包就能判定「没点中 tab」还是「点了但没数据」。
+  private var favProbeTimer: Timer?
+  private var favProbeTicks = 0
+
+  private func scheduleFavProbe() {
+    favProbeTimer?.invalidate()
+    favProbeTicks = 0
+    favProbeTimer = Timer.scheduledTimer(
+      withTimeInterval: 5,
+      repeats: true
+    ) { [weak self] timer in
+      guard let self = self else {
+        timer.invalidate()
+        return
+      }
+      self.favProbeTicks += 1
+      if self.favProbeTicks > 6 || self.finished {
+        timer.invalidate()
+        return
+      }
+      let js = """
+      (function () {
+        var sels = '[data-e2e*="favor" i],a[href*="favorite"],'
+          + 'a[href*="showTab=favor"],[role="tab"],[aria-label*="favor" i]';
+        var cand = 0;
+        try { cand = document.querySelectorAll(sels).length; } catch (e) {}
+        var text = '';
+        try { text = (document.body.innerText || '').slice(0, 400); } catch (e) {}
+        return JSON.stringify({
+          href: String(location.href || ''),
+          cand: cand,
+          hit: !!window.__kumoneFavHit,
+          clicked: !!window.__kumoneClickedTab,
+          seen: window.__kumoneSeenCount || 0,
+          text: text
+        });
+      })()
+      """
+      self.webView?.evaluateJavaScript(js) { [weak self] value, _ in
+        guard let self = self, let raw = value as? String else { return }
+        guard let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(
+                with: data,
+                options: [.fragmentsAllowed]
+              ) as? [String: Any] else { return }
+        self.emit("favState", dict)
+      }
+    }
+  }
+
   private var isOnFavoritesPage: Bool {
     guard let current = webView.url?.absoluteString else { return false }
     if favoritesURL.contains("/user/self") {
@@ -1069,6 +1124,7 @@ extension ShortVideoWebViewController: WKNavigationDelegate {
       reloadingForCollect = false
       webView.evaluateJavaScript(driverScript)
       startTimer()
+      scheduleFavProbe()
       return
     }
     if !collecting {
