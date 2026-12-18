@@ -1160,7 +1160,12 @@ abstract final class ShortVideoWeb {
     if (url.isEmpty) return false;
     final u = url.toLowerCase();
     if (platform == ShortVideoPlatform.tiktok) {
-      return u.contains('/api/favorite') || u.contains('/collection');
+      // 2026-12-18 6S 诊断实锤：TikTok 网页「收藏」用的是
+      // **/api/user/collect/item_list**（collect，不是 collect**ion**）。
+      // 之前只认 /api/favorite 和 /collection，于是 17 条真收藏全被误拒。
+      return u.contains('/api/favorite') ||
+          u.contains('/api/user/collect') ||
+          u.contains('/collection');
     }
     return u.contains('listcollection') ||
         u.contains('collection') ||
@@ -1350,6 +1355,7 @@ String hookJs(ShortVideoPlatform platform) {
       // 页面自己发出了收藏接口请求 → 告诉 driver「已经命中」，别再重复点 tab。
       try {
         if (String(url).indexOf('/api/favorite') >= 0
+            || String(url).indexOf('/api/user/collect') >= 0
             || String(url).indexOf('collection') >= 0) {
           window.__kumoneFavHit = true;
         }

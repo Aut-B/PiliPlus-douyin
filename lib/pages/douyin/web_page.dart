@@ -410,6 +410,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
     if (!interesting(text)) return;
     try {
       if (String(url).indexOf('/api/favorite') >= 0
+          || String(url).indexOf('/api/user/collect') >= 0
           || String(url).indexOf('collection') >= 0) {
         window.__kumoneFavHit = true;
       }
