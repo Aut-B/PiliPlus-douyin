@@ -944,7 +944,7 @@ final class ShortVideoWebViewController: UIViewController {
         return
       }
       self.favProbeTicks += 1
-      if self.favProbeTicks > 6 || self.finished {
+      if self.favProbeTicks > 6 || self.webView == nil {
         timer.invalidate()
         return
       }
