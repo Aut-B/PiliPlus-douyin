@@ -127,6 +127,10 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   /// 守 6S 低性能：每次只滚一屏多一点、间隔带抖动，绝不猛刷。
   web.InAppWebViewController? _controller;
   Timer? _scrollTimer;
+  /// 收藏 tab 探针（对齐 iOS 原生的 favProbe）：每 5 秒采样一次页面状态，
+  /// 让一份诊断就能定「没收藏 tab / 点不中 / 抓到请求没入库」三条分支。
+  Timer? _favProbeTimer;
+  int _favProbeTicks = 0;
   final Stopwatch _scrollWatch = Stopwatch();
   int _scrollSteps = 0;
   int _idleTicks = 0;
@@ -215,7 +219,54 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   @override
   void dispose() {
     _scrollTimer?.cancel();
+    _favProbeTimer?.cancel();
+    _favProbeTimer = null;
     super.dispose();
+  }
+
+  /// 收藏 tab 探针：每 5 秒采样一次页面地址、候选数、是否点中、是否抓到收藏请求、
+  /// 抓到多少条。与 iOS 原生 `favProbe` 同名同字段，一份诊断即可按三条分支定案。
+  void _startFavProbe() {
+    if (_favProbeTimer != null || _controller == null) return;
+    _favProbeTicks = 0;
+    _favProbeTimer = Timer.periodic(const Duration(seconds: 5), (timer) async {
+      final c = _controller;
+      if (c == null) {
+        timer.cancel();
+        return;
+      }
+      _favProbeTicks += 1;
+      if (_favProbeTicks > 8) {
+        timer.cancel();
+        _favProbeTimer = null;
+        return;
+      }
+      try {
+        final raw = await c.evaluateJavascript(
+          source:
+              '(function(){var sels=\'[data-e2e*="favor" i],a[href*="favorite"],'
+              'a[href*="showTab=favor"],[role="tab"],[aria-label*="favor" i]\';'
+              'var cand=0;try{cand=document.querySelectorAll(sels).length;}catch(e){}'
+              'return JSON.stringify({href:String(location.href||\'\'),cand:cand,'
+              'hit:!!window.__kumoneFavHit,clicked:!!window.__kumoneClickedTab,'
+              'seen:window.__kumoneSeenCount||0,'
+              'text:(document.body.innerText||\'\').slice(0,400)});})()',
+        );
+        final text = raw?.toString() ?? '';
+        final map =
+            text.isNotEmpty ? jsonDecode(text) as Map<String, dynamic> : null;
+        if (map == null) return;
+        DiagProbe.event('web-page-state', <String, Object?>{
+          'platform': widget.platform.id,
+          'finalUrl': map['href'],
+          'favTabCandidates': map['cand'],
+          'favoritesHit': map['hit'],
+          'tabClicked': map['clicked'],
+          'seenCount': map['seen'],
+          'bodyTextHead': map['text'],
+        });
+      } catch (_) {}
+    });
   }
 
   String get _startUrl => widget.loginFirst
@@ -289,7 +340,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                     ))
                     .length;
               } catch (_) {}
-              DiagProbe.event('web-page-state', <String, Object?>{
+              DiagProbe.event('web-page-load', <String, Object?>{
                 'platform': widget.platform.id,
                 'expectedFavoritesUrl': widget.platform.favoritesUrl,
                 'finalUrl': cur.length > 200 ? cur.substring(0, 200) : cur,
@@ -322,6 +373,8 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                     knownCount: widget.knownCount,
                   ),
                 );
+                // 注入 driver 后启动收藏 tab 探针（与 iOS favProbe 同名同字段）。
+                _startFavProbe();
               }
               await controller.evaluateJavascript(
                 source: _hookScript(widget.platform),
@@ -413,6 +466,14 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
           || String(url).indexOf('/api/user/collect') >= 0
           || String(url).indexOf('collection') >= 0) {
         window.__kumoneFavHit = true;
+      }
+    } catch (e) {}
+    try {
+      // 与 iOS hookJs 对齐：只数明确的视频 id 字段，用来让 driverJs 在
+      // 「抓够本地基线」时提前停，避免把整个收藏夹反复翻旧数据。
+      var ids = text.match(/"(?:aweme_id|item_id)"\\s*:\\s*"?([0-9]{8,})/g);
+      if (ids) {
+        window.__kumoneSeenCount = (window.__kumoneSeenCount || 0) + ids.length;
       }
     } catch (e) {}
     try {

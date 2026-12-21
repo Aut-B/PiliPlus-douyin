@@ -1,7 +1,8 @@
-import 'dart:async' show Timer, unawaited;
+import 'dart:async' show TimeoutException, Timer, unawaited;
 import 'dart:convert';
 
 import 'package:PiliPlus/pages/douyin/cache.dart';
+import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/player_bridge.dart';
 import 'package:PiliPlus/pages/douyin/playlist.dart';
@@ -400,12 +401,13 @@ class UnifiedFavoritesPage extends StatefulWidget {
 
 class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
   List<UnifiedFolder> _folders = [];
+  bool _pulling = false;
 
   @override
   void initState() {
     super.initState();
     _reload();
-    unawaited(_pull());
+    unawaited(_pull(silent: true));
   }
 
   void _reload() {
@@ -413,9 +415,60 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
     setState(() => _folders = UnifiedFavRepo.listFolders());
   }
 
-  Future<void> _pull() async {
-    final changed = await UnifiedFavRepo.pullMerge();
-    if (changed && mounted) _reload();
+  /// 「刷新」= 与 WebDAV 同步统一收藏的**元数据**（unified_favorites.json）。
+  ///
+  /// ⚠️ 它不解析 TikTok 收藏——TikTok 收藏解析的入口在 TikTok 收藏页的
+  /// 「打开网页 / 抓取」（web_page.dart / DouyinWebPage）。
+  ///
+  /// 2026-12-21：以前这里没有任何 loading/结果反馈，WebDAV 慢时看起来像
+  /// 「长时间黑屏/无结果」。现在给 6 秒超时 + 进行中 spinner + 结果提示。
+  Future<void> _pull({bool silent = false}) async {
+    if (_pulling) return;
+    if (silent && !ShortVideoSync.configured) return;
+    final sw = Stopwatch()..start();
+    setState(() => _pulling = true);
+    try {
+      var changed = false;
+      try {
+        changed = await UnifiedFavRepo.pullMerge().timeout(
+          const Duration(seconds: 6),
+        );
+      } on TimeoutException {
+        if (mounted) {
+          setState(() => _pulling = false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('WebDAV 同步超时（6 秒）：网络或服务器没响应，稍后再试')),
+          );
+        }
+        return;
+      }
+      if (changed && mounted) _reload();
+      final ms = sw.elapsedMilliseconds;
+      DiagProbe.event('unified-pull', <String, Object?>{
+        'changed': changed,
+        'elapsedMs': ms,
+        'folders': _folders.length,
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              changed
+                  ? '已与 WebDAV 同步统一收藏（$ms ms）'
+                  : '已查 WebDAV：统一收藏没有变化（$ms ms）\nTikTok 收藏解析请到 TikTok 收藏页点「打开网页 / 抓取」',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('统一收藏同步失败：$e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _pulling = false);
+    }
   }
 
   Future<void> _create() async {
@@ -468,9 +521,15 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
         title: const Text('统一收藏'),
         actions: [
           IconButton(
-            tooltip: '与 WebDAV 同步',
-            onPressed: () => unawaited(_pull()),
-            icon: const Icon(Icons.sync),
+            tooltip: _pulling ? '同步中…' : '与 WebDAV 同步（只同步统一收藏元数据）',
+            onPressed: _pulling ? null : () => unawaited(_pull()),
+            icon: _pulling
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.sync),
           ),
           IconButton(
             tooltip: '新建收藏夹',
@@ -479,8 +538,25 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
           ),
         ],
       ),
-      body: _folders.isEmpty
-          ? Center(
+      body: Column(
+        children: [
+          // 明确提示：本页的「刷新」只做 WebDAV 元数据同步，不解析 TikTok 收藏。
+          // 用户 2026-12-21 实测把「刷新」当收藏解析入口 → 永远没结果。
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+            color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+            child: Text(
+              '本页「同步」只拉 WebDAV 的统一收藏元数据；要解析 TikTok 收藏，'
+              '请到 TikTok 收藏页点「打开网页 / 抓取」。',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Expanded(
+            child: _folders.isEmpty
+                ? Center(
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 32),
                 child: Column(
@@ -532,6 +608,9 @@ class _UnifiedFavoritesPageState extends State<UnifiedFavoritesPage> {
                 );
               },
             ),
+          ),
+        ],
+      ),
     );
   }
 }
