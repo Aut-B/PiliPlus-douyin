@@ -944,7 +944,7 @@ final class ShortVideoWebViewController: UIViewController {
         return
       }
       self.favProbeTicks += 1
-      if self.favProbeTicks > 6 || self.webView == nil {
+      if self.favProbeTicks > 60 || self.webView == nil {
         timer.invalidate()
         return
       }
@@ -1024,6 +1024,8 @@ final class ShortVideoWebViewController: UIViewController {
     collecting = false
     startButton.title = "开始抓取"
     stopTimer()
+    favProbeTimer?.invalidate()
+    favProbeTimer = nil
     webView.evaluateJavaScript(
       "try{clearInterval(window.__kumoneDriver);window.__kumoneDriver=null;"
       + "localStorage.setItem('__kumoneArm','0');}catch(e){}"
@@ -1046,7 +1048,7 @@ final class ShortVideoWebViewController: UIViewController {
   private func tick() {
     guard collecting else { return }
     webView.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight);")
-    if Date().timeIntervalSince(startedAt) > 300 {
+    if Date().timeIntervalSince(startedAt) > 180 {
       stopCollecting(message: "抓取超时，收到 \(received) 段数据")
       return
     }

@@ -17,6 +17,7 @@
 // 这样不需要新增原生代码，Android 也能走「登录 → 拿 cookie → 解析 → 播放/缓存」。
 
 import 'dart:async';
+import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert';
 
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
@@ -86,6 +87,7 @@ abstract final class DouyinWebPage {
     ShortVideoPlatform platform, {
     int knownCount = 0,
     bool loginFirst = false,
+    bool autoStart = false,
   }) async {
     final context = Get.context;
     if (context == null) return;
@@ -95,6 +97,7 @@ abstract final class DouyinWebPage {
           platform: platform,
           knownCount: knownCount,
           loginFirst: loginFirst,
+          autoStart: autoStart,
         ),
       ),
     );
@@ -106,11 +109,15 @@ class _ShortVideoWebView extends StatefulWidget {
     required this.platform,
     required this.knownCount,
     required this.loginFirst,
+    this.autoStart = false,
   });
 
   final ShortVideoPlatform platform;
   final int knownCount;
   final bool loginFirst;
+
+  /// 「直连同步（只拉新增）」：进页后自动走收藏页 + 抓取，并给出明确收尾。
+  final bool autoStart;
 
   @override
   State<_ShortVideoWebView> createState() => _ShortVideoWebViewState();
@@ -140,9 +147,85 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   int _totalSkipped = 0;
   String _summary = '';
 
+  /// 直连同步收尾：必须给出「新增 N 条」或失败原因，不能一直停在抓取中。
+  Timer? _loadTimeout;
+  Timer? _directWatch;
+  bool _directDone = false;
+  int _lastDirectCount = 0;
+  int _lastDirectAtMs = 0;
+  int _loggedInAtMs = 0;
+  final Stopwatch _directSw = Stopwatch();
+
   static const int _maxScrollSteps = 90;
   static const Duration _maxScrollTime = Duration(seconds: 210);
   static const int _idleTicksToStop = 8;
+
+  @override
+  void initState() {
+    super.initState();
+    // 页面加载兜底：20 秒还没 onLoadStop 就收起转圈，别让用户对着转圈干等。
+    _loadTimeout = Timer(const Duration(seconds: 20), () {
+      if (mounted && _loading) setState(() => _loading = false);
+    });
+    if (widget.autoStart) _startDirectWatch();
+  }
+
+  /// 直连同步的收尾判定（安卓没有原生通道，只能由页面自己判）：
+  /// 有新增后 12 秒不再涨 = 完成；45 秒一条都没抓到 = 失败；180 秒硬超时。
+  void _startDirectWatch() {
+    _directDone = false;
+    _lastDirectCount = 0;
+    _lastDirectAtMs = 0;
+    _loggedInAtMs = 0;
+    _directSw
+      ..reset()
+      ..start();
+    ShortVideoWeb.onStatus?.call('直连同步：正在打开收藏页…');
+    _directWatch?.cancel();
+    _directWatch = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (_directDone) return;
+      final elapsed = _directSw.elapsedMilliseconds;
+      if (_captured != _lastDirectCount) {
+        _lastDirectCount = _captured;
+        _lastDirectAtMs = elapsed;
+        final msg = '直连同步：已新增 $_captured 条…';
+        ShortVideoWeb.onStatus?.call(msg);
+        if (mounted) setState(() => _summary = msg);
+      }
+      final idle = elapsed - _lastDirectAtMs;
+      if (_captured > 0 && idle >= 12000) {
+        _finishDirect('没有新条目');
+      } else if (_captured == 0 &&
+          _loggedInAtMs > 0 &&
+          elapsed - _loggedInAtMs >= 45000) {
+        _finishDirect('没抓到收藏数据（已登录但收藏接口没有返回条目）');
+      } else if (elapsed >= 180000) {
+        _finishDirect(_loggedInAtMs == 0 ? '未登录，超时退出' : '超时');
+      }
+    });
+  }
+
+  void _finishDirect(String reason) {
+    if (_directDone) return;
+    _directDone = true;
+    _directWatch?.cancel();
+    _directWatch = null;
+    _favProbeTimer?.cancel();
+    _favProbeTimer = null;
+    final ok = _captured > 0;
+    final msg = ok
+        ? '直连同步完成：新增 $_captured 条（$reason）'
+        : '直连同步失败：$reason';
+    DiagProbe.event('direct-sync-done', <String, Object?>{
+      'platform': widget.platform.id,
+      'ok': ok,
+      'added': _captured,
+      'reason': reason,
+      'elapsedMs': _directSw.elapsedMilliseconds,
+    });
+    ShortVideoWeb.onStatus?.call(msg);
+    if (mounted) setState(() => _summary = msg);
+  }
 
   void _startAutoScroll() {
     if (_autoScrollRunning || _controller == null) return;
@@ -176,8 +259,16 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
         _lastIngestCount = _captured;
       }
       if (_idleTicks >= _idleTicksToStop) {
-        _stopAutoScroll('没有新条目');
-        return;
+        // 直连同步刚开始、一条都还没抓到：再等等（登录/收藏接口可能还在路上），
+        // 别在 11 秒就宣布「没有新条目」。
+        if (widget.autoStart &&
+            _captured == 0 &&
+            _scrollWatch.elapsed < const Duration(seconds: 45)) {
+          _idleTicks = 0;
+        } else {
+          _stopAutoScroll('没有新条目');
+          return;
+        }
       }
       _scrollSteps++;
       // 每次滚一屏的 85%，避免跨过未渲染的内容；间隔已带 1.4s 节奏。
@@ -214,10 +305,23 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
         SnackBar(content: Text(msg), duration: const Duration(seconds: 6)),
       );
     }
+    if (widget.autoStart && _captured > 0) _finishDirect(reason);
   }
 
   @override
   void dispose() {
+    _loadTimeout?.cancel();
+    _directWatch?.cancel();
+    _directWatch = null;
+    _directSw.stop();
+    // 用户用系统返回键直接退出时也要给列表页一个明确结论，别停在「同步中」。
+    if (widget.autoStart && !_directDone) {
+      _directDone = true;
+      final msg = _captured > 0
+          ? '直连同步完成：新增 $_captured 条（页面已关闭）'
+          : '直连同步失败：页面在抓到数据前被关闭';
+      ShortVideoWeb.onStatus?.call(msg);
+    }
     _scrollTimer?.cancel();
     _favProbeTimer?.cancel();
     _favProbeTimer = null;
@@ -236,7 +340,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
         return;
       }
       _favProbeTicks += 1;
-      if (_favProbeTicks > 8) {
+      if (_favProbeTicks > 60) {
         timer.cancel();
         _favProbeTimer = null;
         return;
@@ -322,11 +426,27 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               domStorageEnabled: true,
               allowFileAccess: true,
             ),
+            // 抓包 hook 必须在页面脚本之前就位：以前只在 onLoadStop 注入，
+            // 页面首屏自己发的收藏请求已经过去了，抓不到第一批（安卓一直
+            // 「同步没推进」的原因之一）。
+            initialUserScripts: UnmodifiableListView(
+              <web.UserScript>[
+                web.UserScript(
+                  source: _hookScript(widget.platform),
+                  injectionTime: web.UserScriptInjectionTime.AT_DOCUMENT_START,
+                ),
+              ],
+            ),
             onLoadStop: (controller, url) async {
-              if (mounted) setState(() => _loading = false);
+              _loadTimeout?.cancel();
+              if (mounted && _loading) setState(() => _loading = false);
               final cur = url?.toString() ?? '';
               final onFavorites =
-                  cur.contains('collection') || cur.contains('favorite');
+                  cur.contains('collection') ||
+                  cur.contains('favorite') ||
+                  cur.contains('/@me') ||
+                  (widget.platform == ShortVideoPlatform.tiktok &&
+                      cur.contains('tiktok.com/@'));
               // 每次页面加载完就把 cookie 同步到 Dart 侧：用户登录后可能直接
               // 用系统返回键退出，不一定点右上角那个勾。这里同步一次，保证
               // 播放/缓存链路拿到的是最新登录态。
@@ -348,6 +468,14 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                 'isRoot': cur == widget.platform.homeUrl,
               });
               _controller = controller;
+              if (cookieLen > 0 && _loggedInAtMs == 0 && _directSw.isRunning) {
+                _loggedInAtMs = _directSw.elapsedMilliseconds;
+              }
+              if (cookieLen == 0 && widget.autoStart) {
+                ShortVideoWeb.onStatus?.call(
+                  '直连同步：等待登录（在页面里登录后会自动抓取收藏）',
+                );
+              }
               if (cookieLen > 0 && _isFavoritesApiPlatform()) {
                 // 已登录：先落到「我的主页」，再由 driver 点开「收藏」tab。
                 //
@@ -375,6 +503,9 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                 );
                 // 注入 driver 后启动收藏 tab 探针（与 iOS favProbe 同名同字段）。
                 _startFavProbe();
+                if (widget.autoStart) {
+                  ShortVideoWeb.onStatus?.call('直连同步：已登录，正在抓取收藏…');
+                }
               }
               await controller.evaluateJavascript(
                 source: _hookScript(widget.platform),
@@ -436,6 +567,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   Future<void> _finish() async {
     // 关页面前把 cookie 落到 Dart 侧缓存，播放/缓存链路直接可用。
     await _syncCookie();
+    if (widget.autoStart && !_directDone) _finishDirect('手动结束');
     if (mounted) Navigator.of(context).pop();
   }
 

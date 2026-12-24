@@ -108,7 +108,11 @@ abstract final class ShortVideoWeb {
         platform,
         knownCount: knownCount,
         loginFirst: loginFirst,
+        autoStart: autoStart,
       );
+      // 安卓网页走 Dart 路由，原生不会发 closed：这里补一次，让列表页重新
+      // 读库并显示结论（否则「直连同步」结束后列表还停在旧条数）。
+      onClosed?.call();
       return;
     }
     // 直接同步入口：打开后立刻让原生切到收藏页并开始抓取。

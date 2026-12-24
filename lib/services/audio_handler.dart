@@ -174,6 +174,22 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
 
   Duration? _lastPos;
   _StatusConfig? _lastConfig;
+
+  /// 真实播放确认：position 至少推进过一次才允许对外报 playing。
+  ///
+  /// 2026-12-24 用户自检：TikTok 条目 dumpsys media_session 短暂 PLAYING(3)
+  /// 后 NONE(0)、position=0 不推进——mpv 的 playing 事件在数据还没真正
+  /// 走起来时就会置位，直接透传就是「假 PLAYING」。这里改成位置推进过才
+  /// 报 playing，之前报 buffering（宁可晚报，不假报）。
+  Duration? _confirmPos;
+  bool _playConfirmed = false;
+  bool get playConfirmed => _playConfirmed;
+
+  void _resetPlayConfirm() {
+    _confirmPos = null;
+    _playConfirmed = false;
+  }
+
   void onUpdateState(
     PlayerStatus status,
     bool isBuffering,
@@ -187,6 +203,15 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
     }
 
     if (onPlay != null && debugLabel == 'onVideoPaused') return;
+
+    // 位置推进过才算真的在播（见 [_playConfirmed] 的说明）。
+    if (status == .playing) {
+      final last = _confirmPos;
+      if (last != null && position > last) {
+        _playConfirmed = true;
+      }
+      _confirmPos = position;
+    }
 
     final newConfig = (status, isBuffering, isLive, speed);
     if (_lastConfig == newConfig) {
@@ -206,8 +231,10 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
         playing = false;
         processingState = .completed;
       case .playing:
-        playing = true;
-        processingState = isBuffering ? .buffering : .ready;
+        playing = _playConfirmed;
+        processingState = (isBuffering || !_playConfirmed)
+            ? .buffering
+            : .ready;
       case .paused:
         playing = isBuffering;
         processingState = isBuffering ? .buffering : .ready;
@@ -343,6 +370,8 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
         return;
     }
     _item.add(mediaItem);
+    // 换了一条：上一版的「已确认在播」不能带过来，重新等位置推进。
+    _resetPlayConfirm();
     setMediaItem(mediaItem);
   }
 
@@ -371,6 +400,7 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
     _item.clear();
     _lastPos = null;
     _lastConfig = null;
+    _resetPlayConfirm();
     /**
      * if (playbackState.processingState == AudioProcessingState.idle &&
             previousState?.processingState != AudioProcessingState.idle) {

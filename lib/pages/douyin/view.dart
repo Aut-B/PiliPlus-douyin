@@ -1,4 +1,4 @@
-import 'dart:async' show unawaited;
+import 'dart:async' show Timer, unawaited;
 
 import 'package:PiliPlus/common/style.dart' show Style;
 import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
@@ -311,6 +311,8 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
 
   @override
   void dispose() {
+    _directTimeout?.cancel();
+    _directTimeout = null;
     _bottomBarOffset.dispose();
     // 切到别的 tab 时本页可能带着主界面底栏的位移一起消失：延到下一帧
     // 复位，避免在销毁过程中触发主界面重建。主界面控制器若已关闭，
@@ -571,6 +573,13 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   /// 网页弹层是否正在打开，避免连点叠两个。
   bool _openingWeb = false;
 
+  /// 直连同步本轮状态：是否进行中、起始条数（算「新增 N 条」）、最终结论、
+  /// 以及兜底超时。直连同步必须有明确结束态，不能一直停在「同步中」。
+  bool _directActive = false;
+  int _directBaseCount = 0;
+  String _directSummary = '';
+  Timer? _directTimeout;
+
   /// 网页里是否明确处于未登录状态；由原生状态文字驱动。
   bool _webLoggedOut = false;
 
@@ -584,8 +593,32 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     ShortVideoWeb.onPayload = _ingest;
     ShortVideoWeb.onStatus = (text) {
       if (!mounted) return;
+      var shown = text;
+      if (_directActive) {
+        // 原生/安卓网页的抓取收尾：补上本轮「新增 N 条」。
+        if (text.contains('抓取完成') ||
+            text.contains('抓取超时') ||
+            text.startsWith('已停止')) {
+          final added = _videos.length - _directBaseCount;
+          final kind = text.contains('超时')
+              ? '超时'
+              : (text.contains('完成') ? '完成' : '已停止');
+          shown = '直连同步$kind：新增 ${added < 0 ? 0 : added} 条（$text）';
+          _directSummary = shown;
+          _directActive = false;
+          _directTimeout?.cancel();
+        } else if (text.startsWith('直连同步')) {
+          _directSummary = text;
+          if (text.startsWith('直连同步完成') ||
+              text.startsWith('直连同步失败')) {
+            _directActive = false;
+            _directTimeout?.cancel();
+            _directTimeout = null;
+          }
+        }
+      }
       setState(() {
-        _status = text;
+        _status = shown;
         if (text.contains('未登录')) {
           _webLoggedOut = true;
         } else if (text.contains('已登录') || text.contains('登录成功')) {
@@ -601,9 +634,18 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       // 后面的解析 / 下载直接读新值，别再用登录前的空串。
       ShortVideoWeb.clearCookieCacheFor(platform.cookieDomainNeedle);
       _reload();
+      final summary = _directSummary;
+      _directActive = false;
+      _directSummary = '';
+      _directTimeout?.cancel();
+      _directTimeout = null;
       // 未登录提示保留到下次真的检测到登录态：关掉网页也能看到
       // 「未登录，点右上角登录」，不会以为已经登录过了。
-      setState(() => _status = '本地 ${_videos.length} 条');
+      setState(
+        () => _status = summary.isNotEmpty
+            ? summary
+            : '本地 ${_videos.length} 条',
+      );
       ShortVideoAutoCache.schedule();
       _sync(silent: true);
       final pending = _pendingLink;
@@ -649,16 +691,36 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     if (_openingWeb) return;
     _openingWeb = true;
     _installWebHandlers();
+    _directBaseCount = _videos.length;
+    _directSummary = '';
+    _directActive = true;
+    _directTimeout?.cancel();
+    // 状态在打开网页之前就置好；原生/网页之后发来的 status 才不会被这里
+    // 覆盖（以前 await 完再写一句，正好把「正在抓取」盖成「同步中…」）。
+    if (mounted) {
+      setState(() => _status = '直连同步：正在打开收藏页…');
+    }
+    // 兜底：200 秒还没收到任何完成回执，也要给出明确结论，不能一直转圈。
+    _directTimeout = Timer(const Duration(seconds: 200), () {
+      if (!mounted || !_directActive) return;
+      _directActive = false;
+      final added = _videos.length - _directBaseCount;
+      final msg =
+          '直连同步超时：200 秒未收到完成回执，新增 ${added < 0 ? 0 : added} 条';
+      _directSummary = msg;
+      setState(() => _status = msg);
+      SmartDialog.showToast(msg);
+    });
     try {
       await ShortVideoWeb.open(
         platform,
         knownCount: _videos.length,
         autoStart: true,
       );
-      if (mounted) {
-        setState(() => _status = '直连同步：只拉取新增收藏…');
-      }
     } catch (e) {
+      _directActive = false;
+      _directTimeout?.cancel();
+      _directTimeout = null;
       if (mounted) setState(() => _status = '直连同步失败：$e');
       SmartDialog.showToast('直连同步失败: $e');
     } finally {

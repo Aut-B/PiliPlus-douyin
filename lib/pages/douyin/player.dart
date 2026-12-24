@@ -167,6 +167,13 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   void Function()? _savedBgOnSkipToPrevious;
   int? _bgTextureId;
 
+  /// 本条是否已把「确认在播」补发给锁屏/画中画（见 [_onPositionTick]）。
+  bool _bgConfirmPublished = false;
+
+  /// 假播放检测：状态说在播但位置一直没推进过的起始时刻与已记录标记。
+  int? _fakePlayingSinceMs;
+  bool _fakePlayingLogged = false;
+
   /// 页面已经在退，避免重复触发。
   bool _leaving = false;
 
@@ -941,6 +948,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     }
     _cancelFirstFrameWatchdog();
     _firstFrameSeen = false;
+    _bgConfirmPublished = false;
+    _fakePlayingSinceMs = null;
+    _fakePlayingLogged = false;
     _opening = true;
     _completionArmed = false;
     _openMediaMissing = false;
@@ -1420,7 +1430,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
         } catch (_) {}
       }
       _publishPipState();
-      _armPipAutoEnter('open');
+      if (videoPlayerServiceHandler?.playConfirmed ?? false) {
+        _armPipAutoEnter('open');
+      }
       _completionArmed = true;
       _armedSession = session;
       // 178: 每次开流成功都把 PiP 判卡基准对齐到当前位置。
@@ -1635,6 +1647,18 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
     final isPlaying = _player.playerStatus.isPlaying;
     if (_isPlaying.value != isPlaying) {
       _isPlaying.value = isPlaying;
+    }
+    // 位置推进 = 真的在播。媒体会话/锁屏/画中画此前按 buffering 报，
+    // 这里补发一次确认后的状态（并恢复「上一条/下一条」控件）。
+    final handler = videoPlayerServiceHandler;
+    if (isPlaying &&
+        handler != null &&
+        handler.playConfirmed &&
+        !_bgConfirmPublished) {
+      _bgConfirmPublished = true;
+      _publishBackgroundState();
+      _publishPipState(position.inMilliseconds);
+      _armPipAutoEnter('play-confirmed');
     }
     // 进度只推给底部那一小块 ValueListenableBuilder，不再让整个页面或
     // Obx 子树跟着 position 回调重建。
@@ -3122,7 +3146,10 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       _isPlaying.value = isPlaying;
     }
     if (status == PlayerStatus.playing) {
-      _armPipAutoEnter('status-playing');
+      // 位置推进过才武装自动画中画：假 PLAYING 不该弹小窗。
+      if (videoPlayerServiceHandler?.playConfirmed ?? true) {
+        _armPipAutoEnter('status-playing');
+      }
     } else {
       _disarmPipAutoEnter('status-${status.name}');
     }
@@ -3878,6 +3905,7 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
   void _onPlaybackConsistencyTick() {
     if (_disposed || _leaving || _opening || _recovering || !mounted) return;
     if (_appPaused || IOSPipHelper.isActive) return;
+    _checkFakePlaying();
     if (_player.isBuffering.value) {
       _consistencyPauseTicks = 0;
       return;
@@ -3905,6 +3933,53 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
       if (!uiPlaying && realPlaying) _isPlaying.value = true;
     }
   }
+
+  /// 假播放检测：状态说在播，但媒体会话一直没拿到「位置推进」的确认。
+  /// 8 秒还没推进就落一条 `fake-playing`（带四类归因），并提示用户。
+  void _checkFakePlaying() {
+    final playing = _player.playerStatus.isPlaying;
+    final confirmed = videoPlayerServiceHandler?.playConfirmed ?? true;
+    if (!playing || confirmed) {
+      _fakePlayingSinceMs = null;
+      return;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final since = _fakePlayingSinceMs ??= now;
+    if (_fakePlayingLogged || now - since < 8000) return;
+    _fakePlayingLogged = true;
+    final cls = _classifyNoProgress();
+    DiagProbe.event('fake-playing', <String, Object?>{
+      'index': _index,
+      'key': _current.key,
+      'class': cls,
+      'positionMs': _player.positionInMilliseconds,
+      'dataStatus': _player.dataStatus.value.name,
+      'buffering': _player.isBuffering.value,
+      'error': _error,
+      'playUrlError': ShortVideoWeb.lastPlayUrlError,
+      'sinceOpenMs': _openStartedAtMs == 0 ? null : now - _openStartedAtMs,
+    });
+    SmartDialog.showToast(_noProgressText(cls));
+  }
+
+  /// 没真正播起来的原因归类：解析失败 / 无权限 / 无音轨 / 加载中。
+  String _classifyNoProgress() {
+    if (_error != null) return 'parse';
+    final reason = ShortVideoWeb.lastPlayUrlError;
+    if (reason == 'login' || reason == 'blocked') return 'noperm';
+    try {
+      final codec = _player.videoPlayerController?.getProperty('audio-codec');
+      if (codec != null && codec.isEmpty) return 'noaudio';
+    } catch (_) {}
+    return 'loading';
+  }
+
+  String _noProgressText(String cls) => switch (cls) {
+    'parse' => '解析失败：这条没拿到可播放地址',
+    'noperm' => '无权限：需要登录，或被平台拦了这次播放',
+    'noaudio' => '这条没有音轨，播不出声',
+    _ => '播放器还没真正播起来（加载中或加载失败）',
+  };
 
   /// PiP 恢复看门狗是否应生效：iOS 原生 active，或安卓处于 PiP 布局（整 Activity 进小窗）。
   bool get _pipWatchActive =>
@@ -4110,7 +4185,9 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
 
   void _publishPipState([int? positionMs]) {
     if (_disposed || !mounted || !IOSPipHelper.needsUpdate) return;
-    final isPlaying = _player.playerStatus.isPlaying;
+    // 位置没推进过之前不向画中画报在播（与媒体会话同一套确认闸）。
+    final confirmed = videoPlayerServiceHandler?.playConfirmed ?? true;
+    final isPlaying = _player.playerStatus.isPlaying && confirmed;
     final isBuffering = _player.isBuffering.value;
     final isLive = _player.isLive;
     final duration = _player.durationInMilliseconds;

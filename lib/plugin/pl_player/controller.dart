@@ -1459,6 +1459,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         if (posInSeconds != this.position.value) {
           if (posInSeconds == 0 && playerStatus.isPlaying) {
             _updatePlaybackState(position: position);
+          } else if (playerStatus.isPlaying &&
+              videoPlayerServiceHandler?.playConfirmed == false) {
+            // 位置真的推进了：把「已确认在播」回写给媒体会话。锁屏/控制中心
+            // 在此之前按 buffering 报，避免 mpv playing 事件刚置位、位置
+            // 还是 0 时对外假报 PLAYING（见 audio_handler 的确认闸）。
+            _updatePlaybackState(position: position);
           }
 
           this.position.value = posInSeconds;
