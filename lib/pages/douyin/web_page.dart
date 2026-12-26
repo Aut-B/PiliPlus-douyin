@@ -310,6 +310,8 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
 
   @override
   void dispose() {
+    _domTimer?.cancel();
+    _domTimer = null;
     _loadTimeout?.cancel();
     _directWatch?.cancel();
     _directWatch = null;
@@ -439,8 +441,11 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
             ),
             onLoadStop: (controller, url) async {
               _loadTimeout?.cancel();
+              _domTimer?.cancel();
+              _domTimer = null;
               if (mounted && _loading) setState(() => _loading = false);
               final cur = url?.toString() ?? '';
+              final isCollectionPage = cur.contains('/collection/');
               final onFavorites =
                   cur.contains('collection') ||
                   cur.contains('favorite') ||
@@ -476,7 +481,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                   '直连同步：等待登录（在页面里登录后会自动抓取收藏）',
                 );
               }
-              if (cookieLen > 0 && _isFavoritesApiPlatform()) {
+              if (cookieLen > 0 && _isFavoritesApiPlatform() && !isCollectionPage) {
                 // 已登录：先落到「我的主页」，再由 driver 点开「收藏」tab。
                 //
                 // 关键（2026-12-18）：用户一直能在网页端点开收藏，说明页面
@@ -513,6 +518,13 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               // 已落在收藏夹页 → 自动按节奏滚动，直到没有新条目或到上限。
               if (onFavorites) {
                 _startAutoScroll();
+                // 页面兜底：接口报错/没 payload 时从 DOM 收 id 落库（安卓侧）。
+                _startDomFallback(controller);
+              }
+              if (isCollectionPage) {
+                // 合集页：不注 driver（会点回收藏 tab），只做滚动 + DOM 兜底。
+                _startAutoScroll();
+                _startDomFallback(controller);
               }
             },
             onConsoleMessage: (controller, msg) {
@@ -531,6 +543,110 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   }
 
   static const String _kCapturePrefix = '__PP_CAPTURE__';
+
+  /// 安卓侧的 DOM 兜底：每 6 秒从页面里抠一次 `/video/<id>`，只报新增。
+  Timer? _domTimer;
+  final Set<String> _domSent = <String>{};
+  int _domLogged = 0;
+  List<String> _collectionQueue = <String>[];
+  int _collectionIdx = 0;
+  bool _collectionWalking = false;
+  bool _collectionsDone = false;
+  int _collectionTicks = 0;
+
+  void _startDomFallback(web.InAppWebViewController controller) {
+    _domTimer?.cancel();
+    _domTimer = Timer.periodic(const Duration(seconds: 6), (_) async {
+      if (!mounted) return;
+      try {
+        final raw = await controller.evaluateJavascript(source: domIdsJs());
+        final text = raw?.toString() ?? '';
+        if (text.isNotEmpty) {
+          final decoded = jsonDecode(text);
+          if (decoded is List) {
+            final fresh = <String>[];
+            for (final e in decoded) {
+              if (e is! String || e.isEmpty) continue;
+              final id = e.split('|').first;
+              if (id.isEmpty || !_domSent.add(id)) continue;
+              fresh.add(e);
+            }
+            if (fresh.isNotEmpty) {
+              _domLogged += fresh.length;
+              ShortVideoWeb.onDomIds?.call(fresh);
+              DiagProbe.event('dom-ids', <String, Object?>{
+                'platform': widget.platform.id,
+                'fresh': fresh.length,
+                'total': _domLogged,
+              });
+            }
+          }
+        }
+        await _maybeWalkCollections(controller);
+      } catch (_) {}
+    });
+  }
+
+  /// 安卓侧的合集遍历：收藏接口没命中时进入页面里的合集逐个抓。
+  Future<void> _maybeWalkCollections(
+    web.InAppWebViewController controller,
+  ) async {
+    final cur = (await controller.getUrl())?.toString() ?? '';
+    if (!_collectionWalking) {
+      if (_collectionsDone) return;
+      final onProfile =
+          cur.contains('tiktok.com/@') || cur.contains('user/self');
+      if (!onProfile) return;
+      final rawColl = await controller.evaluateJavascript(
+        source: 'JSON.stringify(window.__kumoneCollections||[])',
+      );
+      final collText = rawColl?.toString() ?? '';
+      if (collText.isEmpty) return;
+      final list = jsonDecode(collText);
+      if (list is! List || list.isEmpty) return;
+      _collectionQueue = [
+        for (final e in list)
+          if (e is String && e.isNotEmpty) e,
+      ];
+      if (_collectionQueue.isEmpty) return;
+      _collectionIdx = 0;
+      _collectionWalking = true;
+      _collectionTicks = 0;
+      await _loadNextCollection(controller);
+      return;
+    }
+    _collectionTicks++;
+    if (!cur.contains('/collection/') || _collectionTicks >= 5) {
+      _collectionTicks = 0;
+      await _loadNextCollection(controller);
+    }
+  }
+
+  Future<void> _loadNextCollection(web.InAppWebViewController controller) async {
+    if (_collectionIdx >= _collectionQueue.length) {
+      _collectionWalking = false;
+      _collectionsDone = true;
+      return;
+    }
+    final url = _collectionQueue[_collectionIdx++];
+    DiagProbe.event('collection-load', <String, Object?>{
+      'platform': widget.platform.id,
+      'index': _collectionIdx,
+      'total': _collectionQueue.length,
+      'url': url.length > 120 ? url.substring(0, 120) : url,
+    });
+    try {
+      await controller.loadUrl(
+        urlRequest: web.URLRequest(
+          url: web.WebUri(url),
+          headers: {
+            'User-Agent': widget.platform.mobileUserAgent,
+            'Referer': widget.platform.referer,
+          },
+        ),
+      );
+    } catch (_) {}
+  }
 
   /// 把 CookieManager 里的登录态同步到 Dart 侧缓存。
   ///

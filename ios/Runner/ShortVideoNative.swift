@@ -687,6 +687,17 @@ final class ShortVideoWebViewController: UIViewController {
     loginSucceeded = true
     loginWatchGeneration += 1
     hintButton.isHidden = true
+    if autoStartAfterLogin {
+      // 登录前点过「开始抓取」/自动开始：登录成功直接去收藏页开抓。
+      autoStartAfterLogin = false
+      pendingStart = true
+      favoritesLoadRequested = false
+      loginFallbackLoaded = false
+      loginFallbackClicked = false
+      setStatus("登录成功，正在打开收藏页并自动抓取…")
+      load(favoritesURL)
+      return
+    }
     let current = (webView.url?.absoluteString ?? "").lowercased()
     let onPassport = current.contains("passport") || current.contains("sso")
     if onPassport {
@@ -871,6 +882,10 @@ final class ShortVideoWebViewController: UIViewController {
   }
 
   /// 进页面先看会话 cookie：没有就明确告诉用户「未登录，点右上角登录」。
+  ///
+  /// 已登录时自动开始抓取（2026-12-27 用户实测：以前停在这里要用户手点
+  /// 「开始抓取」，用户不知道要点，一直收不到数据）。用户仍然可以点右上角
+  /// 手动开始/停止。
   private func reportLoginState() {
     loginStateProbeGeneration += 1
     let generation = loginStateProbeGeneration
@@ -878,7 +893,8 @@ final class ShortVideoWebViewController: UIViewController {
       guard let self, generation == self.loginStateProbeGeneration,
             !self.collecting else { return }
       if loggedIn {
-        self.setStatus("已登录：点右上角「开始抓取」")
+        self.setStatus("已登录，自动开始抓取…")
+        self.startCollecting()
         return
       }
       let current = (self.webView.url?.absoluteString ?? "").lowercased()
@@ -912,15 +928,31 @@ final class ShortVideoWebViewController: UIViewController {
     }
   }
 
+  private var favoritesLoadRequested = false
+  private var autoStartAfterLogin = false
+
   func startCollecting() {
     guard !collecting else { return }
-    if !isOnFavoritesPage {
-      pendingStart = true
-      load(favoritesURL)
-      setStatus("正在打开收藏页，加载完自动开始抓取…")
+    if isOnFavoritesPage {
+      pendingStart = false
+      beginCollecting()
       return
     }
-    beginCollecting()
+    pendingStart = true
+    if favoritesLoadRequested { return }
+    ShortVideoCookies.hasSession(for: cookieDomainNeedle) { [weak self] loggedIn in
+      guard let self else { return }
+      if !loggedIn {
+        // 未登录时不硬跳收藏页（会被弹回登录页）：等登录成功后自动开始。
+        self.pendingStart = false
+        self.autoStartAfterLogin = true
+        self.setStatus("未登录：请先登录，登录成功后自动开始抓取")
+        return
+      }
+      self.favoritesLoadRequested = true
+      self.setStatus("正在打开收藏页，加载完自动开始抓取…")
+      self.load(self.favoritesURL)
+    }
   }
 
   /// 每 5 秒上报一次「收藏 tab 到底点没点中、页面地址是什么」。
@@ -931,6 +963,12 @@ final class ShortVideoWebViewController: UIViewController {
   /// 以后一份包就能判定「没点中 tab」还是「点了但没数据」。
   private var favProbeTimer: Timer?
   private var favProbeTicks = 0
+  /// 页面兜底（2026-12-27）：接口报错时从 DOM 收集视频 id。
+  private var domIdsSent = Set<String>()
+  private var collectionQueue = [String]()
+  private var collectionIndex = 0
+  private var collectionMode = false
+  private var collectionDone = false
 
   private func scheduleFavProbe() {
     favProbeTimer?.invalidate()
@@ -962,6 +1000,9 @@ final class ShortVideoWebViewController: UIViewController {
           hit: !!window.__kumoneFavHit,
           clicked: !!window.__kumoneClickedTab,
           seen: window.__kumoneSeenCount || 0,
+          err: !!window.__kumoneFavError,
+          coll: (window.__kumoneCollections || []).length,
+          dom: window.__kumoneDomCount || 0,
           text: text
         });
       })()
@@ -974,9 +1015,107 @@ final class ShortVideoWebViewController: UIViewController {
                 options: [.fragmentsAllowed]
               ) as? [String: Any] else { return }
         self.emit("favState", dict)
+        // 只在「收藏页/合集页」才走 DOM 兜底：主页的视频 tab 也是 /video/ 链接，
+        // 不能把用户自己的作品当收藏收进来。
+        let href = (dict["href"] as? String) ?? ""
+        let clicked = (dict["clicked"] as? Bool) ?? false
+        let onProfile = href.contains("tiktok.com/@") || href.contains("/collection/")
+          || href.contains("user/self") || href.contains("showTab=favor")
+        let hit = (dict["hit"] as? Bool) ?? false
+        let err = (dict["err"] as? Bool) ?? false
+        if onProfile && (clicked || self.collectionMode) && (!hit || err) {
+          self.collectDomIds()
+        }
+        // 合集：收藏接口没命中（作品为空/报错）时点开合集逐个进入。
+        if onProfile && clicked && !hit && !self.collectionMode
+          && !self.collectionDone {
+          self.collectCollections()
+        }
       }
     }
   }
+
+  /// 从 DOM 收集视频卡片 id（`/video/<id>`），只上报新增的。
+  private func collectDomIds() {
+    webView?.evaluateJavaScript(ShortVideoWebViewController.domIdsScript) {
+      [weak self] value, _ in
+      guard let self, let raw = value as? String,
+            let data = raw.data(using: .utf8),
+            let arr = try? JSONSerialization.jsonObject(with: data) as? [String]
+      else { return }
+      var fresh: [String] = []
+      for entry in arr {
+        let id = entry.split(separator: "|").first.map { String($0) } ?? entry
+        if id.isEmpty || self.domIdsSent.contains(id) { continue }
+        self.domIdsSent.insert(id)
+        fresh.append(entry)
+      }
+      guard !fresh.isEmpty else { return }
+      self.emit("domIds", ["ids": fresh])
+      if self.collecting {
+        self.statusLabel.text = "收到 \(self.received) 段数据，页面兜底 \(self.domIdsSent.count) 条…"
+      }
+    }
+  }
+
+  /// 合集：把页面里的合集链接收集起来，逐个进入抓取。
+  private func collectCollections() {
+    webView?.evaluateJavaScript(
+      "JSON.stringify(window.__kumoneCollections || [])"
+    ) { [weak self] value, _ in
+      guard let self, let raw = value as? String,
+            let data = raw.data(using: .utf8),
+            let arr = try? JSONSerialization.jsonObject(with: data) as? [String],
+            !arr.isEmpty
+      else { return }
+      self.collectionQueue = arr
+      self.collectionIndex = 0
+      self.collectionMode = true
+      self.enterNextCollection()
+    }
+  }
+
+  private func enterNextCollection() {
+    guard collectionMode, collectionIndex < collectionQueue.count else {
+      collectionMode = false
+      collectionDone = true
+      if collecting {
+        setStatus("合集抓取结束，收到 \(received) 段数据")
+      }
+      return
+    }
+    let url = collectionQueue[collectionIndex]
+    collectionIndex += 1
+    setStatus("正在进入合集 \(collectionIndex)/\(collectionQueue.count)…")
+    if let u = URL(string: url) {
+      webView.load(URLRequest(url: u))
+    }
+  }
+
+  /// 与 Dart 侧 `domIdsJs()` 同构：从页面链接里抠视频 id 与作者。
+  static let domIdsScript = #"""
+  (function () {
+    try {
+      var out = [];
+      var seen = {};
+      var links = document.querySelectorAll('a[href*="/video/"]');
+      for (var i = 0; i < links.length; i++) {
+        var href = links[i].href || '';
+        var m = href.match(/\/video\/(\d{8,})/);
+        if (!m) continue;
+        var id = m[1];
+        if (seen[id]) continue;
+        seen[id] = 1;
+        var a = href.match(/tiktok\.com\/@([^\/]+)\/video\//);
+        var author = '';
+        try { author = a ? decodeURIComponent(a[1]) : ''; } catch (e) { author = a ? a[1] : ''; }
+        out.push(id + '|' + author);
+      }
+      window.__kumoneDomCount = out.length;
+      return JSON.stringify(out);
+    } catch (e) { return '[]'; }
+  })();
+  """#
 
   private var isOnFavoritesPage: Bool {
     guard let current = webView.url?.absoluteString else { return false }
@@ -996,6 +1135,13 @@ final class ShortVideoWebViewController: UIViewController {
     lastCount = received
     startedAt = Date()
     received = 0
+    domIdsSent.removeAll()
+    collectionQueue = []
+    collectionIndex = 0
+    collectionMode = false
+    collectionDone = false
+    favoritesLoadRequested = false
+    autoStartAfterLogin = false
     setStatus("正在抓取…正在重新加载页面，让收藏接口重新请求一次")
     // 接口请求必须发生在监听装好之后。以前在加载完的页面上补装监听，
     // 页面早把收藏拉过了，于是永远收到 0 段——TikTok 收藏页是整页渲染，
@@ -1026,6 +1172,9 @@ final class ShortVideoWebViewController: UIViewController {
     stopTimer()
     favProbeTimer?.invalidate()
     favProbeTimer = nil
+    collectionMode = false
+    collectionQueue = []
+    collectionIndex = 0
     webView.evaluateJavaScript(
       "try{clearInterval(window.__kumoneDriver);window.__kumoneDriver=null;"
       + "localStorage.setItem('__kumoneArm','0');}catch(e){}"
@@ -1058,6 +1207,15 @@ final class ShortVideoWebViewController: UIViewController {
       idleRounds = 0
       lastCount = received
     }
+    if collectionMode {
+      // 合集模式：一个合集滚到没新内容就进下一个。
+      if idleRounds >= 6 {
+        idleRounds = 0
+        lastCount = received
+        enterNextCollection()
+      }
+      return
+    }
     if idleRounds >= 10 {
       stopCollecting(message: "抓取完成，收到 \(received) 段数据")
     }
@@ -1080,6 +1238,14 @@ extension ShortVideoWebViewController: WKScriptMessageHandler {
     if let popup = payload["popup"] as? String,
        let url = URL(string: popup) {
       presentPopup(url)
+      return
+    }
+
+    if let ids = payload["domIds"] as? [String] {
+      let fresh = ids.filter { !$0.isEmpty }
+      if !fresh.isEmpty {
+        emit("domIds", ["ids": fresh])
+      }
       return
     }
 
@@ -1119,13 +1285,25 @@ extension ShortVideoWebViewController: WKNavigationDelegate {
     hintButton.isHidden = true
     if pendingStart {
       pendingStart = false
-      beginCollecting()
+      favoritesLoadRequested = false
+      if isOnFavoritesPage {
+        beginCollecting()
+      } else {
+        // 没落到收藏页（被重定向到登录/首页）：等登录成功后自动开始。
+        autoStartAfterLogin = true
+      }
       return
     }
     if reloadingForCollect {
       reloadingForCollect = false
       webView.evaluateJavaScript(driverScript)
       startTimer()
+      scheduleFavProbe()
+      return
+    }
+    if collectionMode {
+      // 进到合集页：不注 driver（它只认收藏 tab，会把页面点回去）；
+      // 滚动由 tick 负责，DOM 兜底由探针负责。
       scheduleFavProbe()
       return
     }

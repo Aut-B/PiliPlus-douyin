@@ -33,6 +33,12 @@ abstract final class ShortVideoWeb {
   /// 用户关掉网页。
   static void Function()? onClosed;
 
+  /// 页面兜底抓到的视频 id（DOM 里的 `/video/<id>` 链接）。
+  ///
+  /// 2026-12-27 用户实测：TikTok 收藏接口报「出错了」时一条 payload 都没有，
+  /// 但页面卡片还在。这条旁路不依赖接口，直接从 DOM 拿 id 落库。
+  static void Function(List<String> ids)? onDomIds;
+
   static void _ensureHandler() {
     if (_installed) return;
     _installed = true;
@@ -58,6 +64,14 @@ abstract final class ShortVideoWeb {
               'seenCount': args['seen'],
               'bodyTextHead': args['text'],
             });
+          }
+        case 'domIds':
+          if (args is Map && args['ids'] is List) {
+            final ids = <String>[
+              for (final e in (args['ids'] as List))
+                if (e is String && e.isNotEmpty) e,
+            ];
+            if (ids.isNotEmpty) onDomIds?.call(ids);
           }
         case 'status':
           if (args is String) onStatus?.call(args);
@@ -1169,6 +1183,9 @@ abstract final class ShortVideoWeb {
       // 之前只认 /api/favorite 和 /collection，于是 17 条真收藏全被误拒。
       return u.contains('/api/favorite') ||
           u.contains('/api/user/collect') ||
+          // TikTok 收藏「合集」里的条目走 /api/mix/item_list；合集列表本身
+          // 也带 collect 路径。2026-12-27 用户收藏页改版成「作品 / 合集」。
+          u.contains('/api/mix/item_list') ||
           u.contains('/collection');
     }
     return u.contains('listcollection') ||
@@ -1375,6 +1392,7 @@ String hookJs(ShortVideoPlatform platform) {
       try {
         if (String(url).indexOf('/api/favorite') >= 0
             || String(url).indexOf('/api/user/collect') >= 0
+            || String(url).indexOf('/api/mix/item_list') >= 0
             || String(url).indexOf('collection') >= 0) {
           window.__kumoneFavHit = true;
         }
@@ -1507,15 +1525,67 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
     return false;
   }
 
+  // 3) 合集：TikTok 收藏页有「作品 / 合集」两个子 tab。作品为空或报错时
+  // 点合集，再把每个合集的链接收集起来（原生逐个进入合集抓取）。
+  function clickCollectionsTab() {
+    var nodes = document.querySelectorAll('a,button,div,span,[role="tab"]');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.children && el.children.length > 3) continue;
+      var t = norm(el.textContent);
+      if (!t) continue;
+      if (t.indexOf('\u5408\u96c6') === 0 || t.indexOf('collection') === 0) {
+        return clickEl(el);
+      }
+    }
+    return false;
+  }
+  function collectCollectionLinks() {
+    try {
+      var links = document.querySelectorAll('a[href*="/collection/"]');
+      var arr = [];
+      var seen = {};
+      for (var i = 0; i < links.length; i++) {
+        var h = links[i].href || '';
+        if (!h || seen[h]) continue;
+        seen[h] = 1;
+        arr.push(h);
+      }
+      if (arr.length > 0) {
+        window.__kumoneCollections = arr;
+      }
+    } catch (e) {}
+  }
+
   window.__kumoneDriver = setInterval(function () {
     try {
       tries++;
+      // 页面自己报错（接口 5xx / 风控）：记下来，让诊断能一眼看出「接口没数据」。
+      try {
+        var bodyText = (document.body.innerText || '');
+        if (/出错了|很抱歉|Something went wrong|Please try again/i.test(bodyText)) {
+          window.__kumoneFavError = true;
+        }
+      } catch (e) {}
       // 页面自己发出过收藏接口请求（hook 里置位）就不再点，避免反复跳。
       if (!window.__kumoneFavHit) {
         var clicked = clickByAttribute() || clickByText();
         if (clicked) {
           window.__kumoneClickedTab = true;
         }
+      }
+      // TikTok 收藏改版成「作品 / 合集」两个子 tab（2026-12-27 用户截图：
+      // 作品 0 / 合集 7，作品区还报「出错了」）。只有作品区没抓到东西时才
+      // 切到合集，别把有数据的作品页切走。
+      var noFavYet = !window.__kumoneFavHit
+        && (window.__kumoneSeenCount || 0) === 0;
+      if (tries >= 6 && noFavYet && !window.__kumoneClickedCollections) {
+        if (clickCollectionsTab()) {
+          window.__kumoneClickedCollections = true;
+        }
+      }
+      if (window.__kumoneClickedCollections) {
+        collectCollectionLinks();
       }
       var height = document.body.scrollHeight;
       if (height === lastHeight) {
@@ -1524,7 +1594,14 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
         idleRounds = 0;
         lastHeight = height;
       }
-      if (idleRounds >= 6) {
+      var hasCollections = window.__kumoneCollections
+        && window.__kumoneCollections.length > 0;
+      if (idleRounds >= 6 && (window.__kumoneFavHit || hasCollections)) {
+        clearInterval(window.__kumoneDriver);
+        window.__kumoneDriver = null;
+        return;
+      }
+      if (idleRounds >= 16) {
         clearInterval(window.__kumoneDriver);
         window.__kumoneDriver = null;
         return;
@@ -1540,3 +1617,31 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
 })();
 """;
 }
+
+/// 页面兜底：从 DOM 里收集视频卡片链接（`/video/<id>`），返回 JSON 数组字符串。
+///
+/// 2026-12-27：TikTok 收藏接口整页报「出错了」时一条 payload 都没有，但页面
+/// 卡片还在。这条旁路不依赖接口，把 id 直接交回 Dart 落库（播放时按 id 现解析）。
+String domIdsJs() => r"""
+(function () {
+  try {
+    var out = [];
+    var seen = {};
+    var links = document.querySelectorAll('a[href*="/video/"]');
+    for (var i = 0; i < links.length; i++) {
+      var href = links[i].href || '';
+      var m = href.match(/\/video\/(\d{8,})/);
+      if (!m) continue;
+      var id = m[1];
+      if (seen[id]) continue;
+      seen[id] = 1;
+      var a = href.match(/tiktok\.com\/@([^\/]+)\/video\//);
+      var author = '';
+      try { author = a ? decodeURIComponent(a[1]) : ''; } catch (e) { author = a ? a[1] : ''; }
+      out.push(id + '|' + author);
+    }
+    window.__kumoneDomCount = out.length;
+    return JSON.stringify(out);
+  } catch (e) { return '[]'; }
+})();
+""";

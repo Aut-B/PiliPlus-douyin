@@ -597,6 +597,47 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       ..._videos.map((e) => e.key),
     };
     ShortVideoWeb.onPayload = _ingest;
+    // 页面兜底：接口报错时从 DOM 收集到的视频 id 也能落库（播放时按 id 现解析）。
+    ShortVideoWeb.onDomIds = (ids) {
+      if (!mounted) return;
+      var added = 0;
+      final now = DateTime.now().millisecondsSinceEpoch.toDouble();
+      for (final raw in ids) {
+        final parts = raw.split('|');
+        final id = parts.first.trim();
+        if (id.isEmpty) continue;
+        final key = '${platform.id}:$id';
+        if (!_knownKeys.add(key)) continue;
+        final author = parts.length > 1 ? parts[1].trim() : '';
+        _videos.insert(
+          0,
+          ShortVideo(
+            id: id,
+            platform: platform.id,
+            desc: '',
+            author: author,
+            cover: '',
+            durationMs: 0,
+            playUrl: '',
+            videoId: id,
+            updatedAt: now,
+          ),
+        );
+        added++;
+      }
+      if (added == 0) return;
+      ShortVideoRepo.save(platform, _videos);
+      ShortVideoRepo.unmarkDeleted(platform, ids.map((e) => '${platform.id}:${e.split('|').first}').toList());
+      DiagProbe.event('ingest-dom-ids', <String, Object?>{
+        'platform': platform.id,
+        'seen': ids.length,
+        'added': added,
+        'total': _videos.length,
+      });
+      _lastIngestSummary = '页面兜底新增 $added 条，本地 ${_videos.length} 条';
+      setState(() => _status = _lastIngestSummary);
+      ShortVideoAutoCache.schedule();
+    };
     ShortVideoWeb.onStatus = (text) {
       if (!mounted) return;
       var shown = text;
@@ -681,6 +722,10 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         platform,
         knownCount: _videos.length,
         loginFirst: loginFirst,
+        // iOS：打开后已登录就自动跳收藏页并开始抓取（以前停在
+        // 「已登录：点右上角开始抓取」，用户不知道要点）。
+        // Android 的网页页在 onLoadStop 里已经自动进收藏页并驱动抓取。
+        autoStart: Platform.isIOS,
       );
     } catch (e) {
       if (mounted) setState(() => _status = '打开网页失败：$e');
