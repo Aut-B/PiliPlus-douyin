@@ -5379,37 +5379,43 @@ class _ShortVideoPlayerPageState extends State<ShortVideoPlayerPage>
                 width: metrics.hit,
                 height: metrics.hit,
               ),
-            ],
-          ),
-          title: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => _openPanel(_PlayerPanel.title),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      entry.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
+              // 标题：PlayerBar 新版只有 left/right 两个槽（上游 2.2.2 改的），
+              // 标题跟返回键并排；限宽避免在窄屏把右侧按钮挤掉。
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _openPanel(_PlayerPanel.title),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 170),
+                        child: Text(
+                          entry.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
                       ),
-                    ),
+                      const SizedBox(width: 2),
+                      const Icon(
+                        Icons.expand_more,
+                        size: 16,
+                        color: Colors.white54,
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 2),
-                  const Icon(
-                    Icons.expand_more,
-                    size: 16,
-                    color: Colors.white54,
-                  ),
-                ],
+                ),
               ),
-            ),
+            ],
           ),
           right: Row(
             mainAxisSize: MainAxisSize.min,
