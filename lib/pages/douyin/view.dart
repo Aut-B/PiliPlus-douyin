@@ -580,15 +580,21 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
   String _directSummary = '';
   Timer? _directTimeout;
 
+  /// 本轮网页抓取最后一条结果文字（「收到 N 段…新增 X 条…」）。
+  /// 关网页回来不能又被「本地 N 条」盖掉，否则用户看不到为什么没变化。
+  String _lastIngestSummary = '';
+
   /// 网页里是否明确处于未登录状态；由原生状态文字驱动。
   bool _webLoggedOut = false;
 
   void _installWebHandlers() {
     _rawCount = 0;
+    _lastIngestSummary = '';
+    // 不再把删除墓碑算进已知集合：用户明确点了「抓取收藏」，收藏夹里还在的
+    // 条目就该重新回来（以前墓碑会让这些条目永远被跳过，本地条数永远不涨）。
     _knownKeys = <String>{
       ...ShortVideoRepo.loadSynced(platform),
       ..._videos.map((e) => e.key),
-      ...ShortVideoRepo.loadDeleted(platform),
     };
     ShortVideoWeb.onPayload = _ingest;
     ShortVideoWeb.onStatus = (text) {
@@ -635,16 +641,20 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       ShortVideoWeb.clearCookieCacheFor(platform.cookieDomainNeedle);
       _reload();
       final summary = _directSummary;
+      final ingestSummary = _lastIngestSummary;
       _directActive = false;
       _directSummary = '';
       _directTimeout?.cancel();
       _directTimeout = null;
       // 未登录提示保留到下次真的检测到登录态：关掉网页也能看到
       // 「未登录，点右上角登录」，不会以为已经登录过了。
+      // 本轮抓到什么/为什么没新增，同样保留给用户看。
       setState(
         () => _status = summary.isNotEmpty
             ? summary
-            : '本地 ${_videos.length} 条',
+            : (ingestSummary.isNotEmpty
+                  ? '$ingestSummary · 本地 ${_videos.length} 条'
+                  : '本地 ${_videos.length} 条'),
       );
       ShortVideoAutoCache.schedule();
       _sync(silent: true);
@@ -754,6 +764,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     // 不会被平台重新抓回来。
     // 只让还缺封面的条目再解析一次：收藏列表先到时先入库，后面详情响应
     // 带回来的缩略图从这里补上。
+    final items = ShortVideoParser.countItems(body);
     final fillKeys = <String>{
       for (final video in _videos)
         if (video.cover.trim().isEmpty) video.key,
@@ -777,18 +788,45 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
       _videos[index] = current.copyWith(cover: update.cover);
       updated++;
     }
+    if (added.isNotEmpty) {
+      // 重新抓到的条目撤掉删除墓碑：用户明确点了抓取收藏，就该拿回来。
+      ShortVideoRepo.unmarkDeleted(platform, added.map((e) => e.key).toList());
+    }
     debugPrint(
       '[fav-sync] capture#$_rawCount new=${added.length} '
       'cover=$updated skipped=${result.skipped} '
-      'deleted=0 parsed=${result.parsed}',
+      'deleted=0 parsed=${result.parsed} items=$items',
     );
+    DiagProbe.event('ingest-result', <String, Object?>{
+      'platform': platform.id,
+      'url': url.length > 120 ? url.substring(0, 120) : url,
+      'bytes': body.length,
+      'items': items,
+      'parsed': result.parsed,
+      'added': added.length,
+      'skipped': result.skipped,
+      'updated': updated,
+      'raw': _rawCount,
+    });
     if (added.isEmpty && updated == 0) {
-      if (mounted && result.parsed == 0) {
-        setState(
-          () => _status =
-              '收到 $_rawCount 段数据，无新增'
-              '（跳过 ${result.skipped} 条）',
-        );
+      // 不再静默：收到几段、几段里有多少条、为什么没新增，都要给用户和诊断
+      // 一个明确交代（以前 parsed>0 但条目全被丢掉时这里什么都不说）。
+      if (items > 0 && result.parsed > 0 && result.videos.isEmpty) {
+        DiagProbe.event('ingest-dropped', <String, Object?>{
+          'platform': platform.id,
+          'url': url.length > 120 ? url.substring(0, 120) : url,
+          'items': items,
+          'parsed': result.parsed,
+          'shape': ShortVideoParser.describeFirstItem(body),
+          'bodyHead': body.length > 300 ? body.substring(0, 300) : body,
+        });
+      }
+      final text = result.parsed > 0
+          ? '收到 $_rawCount 段（$items 条），解析出 ${result.parsed} 条但都不可用'
+          : '收到 $_rawCount 段，无新增（跳过 ${result.skipped} 条）';
+      if (mounted) {
+        _lastIngestSummary = text;
+        setState(() => _status = text);
       }
       return;
     }
@@ -802,11 +840,11 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         if (added.isNotEmpty) '新增 ${added.length} 条',
         if (updated > 0) '补封面 $updated 条',
       ];
-      setState(
-        () => _status =
-            '${parts.join('，')}，跳过 ${result.skipped} 条，'
-            '本地 ${_videos.length} 条',
-      );
+      final text =
+          '${parts.join('，')}，跳过 ${result.skipped} 条，'
+          '本地 ${_videos.length} 条';
+      _lastIngestSummary = text;
+      setState(() => _status = text);
     }
   }
 

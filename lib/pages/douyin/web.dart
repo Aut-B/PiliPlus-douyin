@@ -1245,7 +1245,22 @@ abstract final class ShortVideoWeb {
       platform,
       knownKeys: knownKeys,
     );
-    if (result.videos.isEmpty) return 0;
+    if (result.videos.isEmpty) {
+      if (result.parsed > 0) {
+        DiagProbe.event('ingest-dropped', <String, Object?>{
+          'platform': platform.id,
+          'items': ShortVideoParser.countItems(body),
+          'parsed': result.parsed,
+          'shape': ShortVideoParser.describeFirstItem(body),
+          'bodyHead': body.length > 300 ? body.substring(0, 300) : body,
+        });
+      }
+      return 0;
+    }
+    ShortVideoRepo.unmarkDeleted(
+      platform,
+      result.videos.map((e) => e.key).toList(),
+    );
     ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...result.videos]);
     ingestAddedTotal += result.videos.length;
     ingestSkippedTotal += result.skipped;

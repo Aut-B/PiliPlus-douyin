@@ -655,6 +655,27 @@ abstract final class ShortVideoParser {
     }
   }
 
+  /// 诊断用：只报第一段条目的字段形状（键名，不含值）。
+  /// 抓取「收到 N 段却没新增」时一眼看出接口给的字段是不是变了。
+  static String describeFirstItem(String body) {
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) return 'not-json-object';
+      final items = _itemMaps(decoded.cast<String, dynamic>());
+      if (items.isEmpty) return 'items=0';
+      final first = items.first;
+      final nested = first['itemStruct'];
+      final src = nested is Map ? nested.cast<String, dynamic>() : first;
+      final video = src['video'];
+      final vkeys = video is Map
+          ? video.keys.take(24).join(',')
+          : 'video:${video.runtimeType}';
+      return 'itemKeys=${src.keys.take(24).join(',')}|videoKeys=$vkeys';
+    } catch (_) {
+      return '';
+    }
+  }
+
   static List<Map<String, dynamic>> _itemMaps(Map<String, dynamic> root) {
     for (final key in const [
       'aweme_list',
@@ -708,8 +729,9 @@ abstract final class ShortVideoParser {
     final id = _itemId(item);
     if (id.isEmpty) return null;
     final video = source['video'] ?? item['video'];
-    if (video is! Map) return null;
-    final videoMap = video.cast<String, dynamic>();
+    final videoMap = video is Map
+        ? video.cast<String, dynamic>()
+        : const <String, dynamic>{};
 
     String? playUrl;
     var durationMs = 0;
@@ -754,7 +776,11 @@ abstract final class ShortVideoParser {
             '';
     }
 
-    if (playUrl == null || playUrl.isEmpty) return null;
+    // 2026-12-27 用户实测：TikTok 收藏接口返回的条目有时不带可播直链
+    // （`video` 里只有封面/时长），以前这里直接返回 null → 整段收藏被静默
+    // 丢掉（列表一直停在旧条数）。没有直链也先落库：id 与元数据留下，播放
+    // 时由 queue.dart 按条目 id 现解析（TikTok 本来就走这条路）。
+    final playUrlOrEmpty = playUrl ?? '';
 
     final author = source['author'];
     return ShortVideo(
@@ -766,7 +792,7 @@ abstract final class ShortVideoParser {
           : '',
       cover: cover,
       durationMs: durationMs,
-      playUrl: playUrl,
+      playUrl: playUrlOrEmpty,
       videoId: videoId,
       updatedAt: DateTime.now().millisecondsSinceEpoch.toDouble(),
     );
@@ -795,6 +821,9 @@ abstract final class ShortVideoParser {
       'downloadAddr',
       'play_addr',
       'download_addr',
+      'playAddrStruct',
+      'playAddrH264',
+      'play_addr_h264',
     ]) {
       final entry = video[key];
       final direct = _string(entry);
