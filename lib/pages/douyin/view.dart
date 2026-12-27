@@ -311,6 +311,8 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
 
   @override
   void dispose() {
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = null;
     _directTimeout?.cancel();
     _directTimeout = null;
     _bottomBarOffset.dispose();
@@ -530,6 +532,22 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     await _sync(silent: true);
   }
 
+  Timer? _autoSyncTimer;
+
+  /// 抓取完成后的自动同步：**延迟合并**，不立即整表推。
+  ///
+  /// 2026-12-27 用户实测：抓完立刻同步会把刚解析的空壳条目（无封面/无直链）
+  /// 一下子推上去、把别的设备能播的条目盖掉。现在延后 8 秒、且只推「新增 /
+  /// 确有改进」的条目（见 ShortVideoSync.synchronize 的 merged 比较）。
+  void _scheduleAutoSync({Duration delay = const Duration(seconds: 8)}) {
+    if (!ShortVideoSync.configured) return;
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = Timer(delay, () {
+      if (!mounted) return;
+      unawaited(_sync(silent: true));
+    });
+  }
+
   Future<void> _sync({bool silent = false}) async {
     if (_syncing) return;
     if (!ShortVideoSync.configured) {
@@ -698,7 +716,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
                   : '本地 ${_videos.length} 条'),
       );
       ShortVideoAutoCache.schedule();
-      _sync(silent: true);
+      _scheduleAutoSync();
       final pending = _pendingLink;
       if (pending != null) unawaited(_retryPendingLink(pending));
     };

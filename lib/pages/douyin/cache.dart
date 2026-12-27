@@ -245,7 +245,11 @@ abstract final class ShortVideoMediaCache {
       final side = _sidecarFor(file);
       if (!await side.exists()) return false;
       final raw = await side.readAsString();
-      return raw.contains('"videoId":"${video.resolveId}"');
+      if (raw.contains('"videoId":"${video.resolveId}"')) return true;
+      // 同一条目 key 也算匹配：同步合并后 resolveId 的取值来源可能变
+      // （id ↔ videoId），但缓存文件按条目 id 命名、sidecar 也记了 key，
+      // key 相同就是同一条，不能因为元数据变了就把已缓存文件删掉。
+      return raw.contains('"key":"${video.key}"');
     } catch (_) {
       return false;
     }

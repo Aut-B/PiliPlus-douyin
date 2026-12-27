@@ -952,8 +952,71 @@ class ShortVideoSyncDocument {
   }
 }
 
-/// 按 `platform:id` 取并集；同一条以 `updatedAt` 更新的为准。
-/// 胜出的那条如果播放直链是空的，用另一条的直链补上。
+/// 同一条目两侧合并：**字段级「信息更完整者优先」**，空值永不覆盖非空值。
+///
+/// 2026-12-27 用户实测：B 机重解析后（DOM 兜底写出的空壳条目 desc/cover/
+/// playUrl 全空、durationMs=0，但 updatedAt=now 更新）在合并里按「更新的那条
+/// 为准」胜出，把 A 机原本能播、有封面的条目冲成空壳；随后时长变 0 又让
+/// 播放链路强制重解析，缓存条目也一起「看不了」。
+///
+/// 现在每个字段各取更完整的一侧：有 playUrl/cover/desc/author/durationMs
+/// 的一侧胜出，updatedAt 取两者较大值（避免重复推），绝不降级。
+ShortVideo mergeShortVideoPair(ShortVideo a, ShortVideo b) {
+  final aNewer = a.updatedAt >= b.updatedAt;
+  final newer = aNewer ? a : b;
+  final older = aNewer ? b : a;
+  String pick(String x, String y) => x.trim().isNotEmpty ? x : y;
+  final useNewerUrl = newer.playUrl.trim().isNotEmpty;
+  final playUrl = useNewerUrl ? newer.playUrl : older.playUrl;
+  final playExpiresAt = useNewerUrl ? newer.playExpiresAt : older.playExpiresAt;
+  return newer.copyWith(
+    desc: pick(newer.desc, older.desc),
+    author: pick(newer.author, older.author),
+    cover: ShortVideo.thumbnailCover(pick(newer.cover, older.cover)),
+    durationMs: newer.durationMs > 0 ? newer.durationMs : older.durationMs,
+    playUrl: playUrl,
+    playExpiresAt: playExpiresAt,
+    videoId: pick(newer.videoId, older.videoId),
+    updatedAt: newer.updatedAt >= older.updatedAt
+        ? newer.updatedAt
+        : older.updatedAt,
+  );
+}
+
+/// 推送判定：`next` 相对远端现有的 `prev` 是否「值得推」。
+///
+/// 规则：只有补上了远端缺的内容（playUrl/cover/desc/author/videoId/时长）
+/// 或内容不更差且更新时间更晚时才推；空壳条目永远不能覆盖远端可播条目。
+/// 内容完全一致（仅 updatedAt 不同）不推，避免每轮同步重复写远端。
+bool shortVideoImproves(ShortVideo next, ShortVideo prev) {
+  final sameContent =
+      next.playUrl == prev.playUrl &&
+      next.cover == prev.cover &&
+      next.desc == prev.desc &&
+      next.author == prev.author &&
+      next.videoId == prev.videoId &&
+      next.durationMs == prev.durationMs;
+  if (sameContent) return false;
+  if (next.playUrl.trim().isNotEmpty && prev.playUrl.trim().isEmpty) return true;
+  if (next.cover.trim().isNotEmpty && prev.cover.trim().isEmpty) return true;
+  if (next.desc.trim().isNotEmpty && prev.desc.trim().isEmpty) return true;
+  if (next.author.trim().isNotEmpty && prev.author.trim().isEmpty) return true;
+  if (next.videoId.trim().isNotEmpty && prev.videoId.trim().isEmpty) return true;
+  if (next.durationMs > 0 && prev.durationMs <= 0) return true;
+  if (next.updatedAt > prev.updatedAt) {
+    // 时间更晚也要保证内容没有比远端差，避免「空壳 + 新时间」把好条目推掉。
+    if (prev.playUrl.trim().isNotEmpty && next.playUrl.trim().isEmpty) {
+      return false;
+    }
+    if (prev.cover.trim().isNotEmpty && next.cover.trim().isEmpty) return false;
+    if (prev.durationMs > 0 && next.durationMs <= 0) return false;
+    if (prev.desc.trim().isNotEmpty && next.desc.trim().isEmpty) return false;
+    return true;
+  }
+  return false;
+}
+
+/// 按 `platform:id` 取并集；同一条目字段级取更完整的一侧（见 [mergeShortVideoPair]）。
 List<ShortVideo> mergeShortVideos(
   List<ShortVideo> local,
   List<ShortVideo> remote,
@@ -969,24 +1032,7 @@ List<ShortVideo> mergeShortVideos(
       order.add(key);
       continue;
     }
-    final winner = video.updatedAt > existing.updatedAt ? video : existing;
-    final loser = identical(winner, video) ? existing : video;
-    var playUrl = winner.playUrl;
-    if (playUrl.isEmpty) playUrl = existing.playUrl;
-    if (playUrl.isEmpty) playUrl = video.playUrl;
-    var videoId = winner.videoId;
-    if (videoId.isEmpty) videoId = existing.videoId;
-    if (videoId.isEmpty) videoId = video.videoId;
-    // 另一台设备 / 旧版本写进来的条目可能没有封面：合并时用另一侧的缩略图
-    // 补上，别让更新的那条把封面冲掉。
-    final cover = ShortVideo.thumbnailCover(
-      winner.cover.trim().isNotEmpty ? winner.cover : loser.cover,
-    );
-    byKey[key] = winner.copyWith(
-      cover: cover,
-      playUrl: playUrl,
-      videoId: videoId,
-    );
+    byKey[key] = mergeShortVideoPair(existing, video);
   }
 
   return order.map((key) => byKey[key]!).toList();

@@ -543,6 +543,17 @@ void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
       durationMs: (list[i].durationMs <= 1000 && resolved.durationMs > 1000)
           ? resolved.durationMs
           : null,
+      // 空壳条目（DOM 兜底/同步过来的）缺封面/标题/作者：解析回来的元数据
+      // 顺手补上，下次同步就能把封面带到别的设备（不覆盖已有的非空值）。
+      cover: (list[i].cover.trim().isEmpty && resolved.cover.trim().isNotEmpty)
+          ? ShortVideo.thumbnailCover(resolved.cover)
+          : null,
+      desc: (list[i].desc.trim().isEmpty && resolved.title.trim().isNotEmpty)
+          ? resolved.title.trim()
+          : null,
+      author: (list[i].author.trim().isEmpty && resolved.author.trim().isNotEmpty)
+          ? resolved.author.trim()
+          : null,
     );
     changed = true;
     break;

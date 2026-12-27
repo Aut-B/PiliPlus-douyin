@@ -508,14 +508,11 @@ abstract final class ShortVideoSync {
     if (delta != null) {
       for (final entry in delta.adds.entries) {
         final existing = byKey[entry.key];
-        if (existing == null || entry.value.updatedAt >= existing.updatedAt) {
-          byKey[entry.key] = _keepCover(entry.value, existing);
-        } else if (existing.cover.isEmpty && entry.value.cover.isNotEmpty) {
-          // 远端这条更旧但带封面：只补封面，不把本地更新的记录退回旧版本。
-          byKey[entry.key] = existing.copyWith(
-            cover: ShortVideo.thumbnailCover(entry.value.cover),
-          );
-        }
+        // 字段级取更完整的一侧：别的设备新解析的空壳条目（无封面/无直链）
+        // 不能把快照里原本能播的那条冲掉（见 mergeShortVideoPair）。
+        byKey[entry.key] = existing == null
+            ? entry.value
+            : mergeShortVideoPair(entry.value, existing);
       }
       for (final entry in delta.deletes.entries) {
         final existing = byKey[entry.key];
@@ -528,14 +525,6 @@ abstract final class ShortVideoSync {
       delta: delta,
       items: byKey.values.toList(),
     );
-  }
-
-  /// 用新记录覆盖旧记录时保住封面：新记录缺缩略图就沿用旧的那条。
-  static ShortVideo _keepCover(ShortVideo next, ShortVideo? previous) {
-    if (previous == null || next.cover.isNotEmpty || previous.cover.isEmpty) {
-      return next;
-    }
-    return next.copyWith(cover: previous.cover);
   }
 
   /// 本地 + 远端取并集，只把新增 / 删除写进增量文件。
@@ -597,14 +586,16 @@ abstract final class ShortVideoSync {
     final remoteByKey = <String, ShortVideo>{
       for (final video in remote.items) video.key: video,
     };
+    // 推送只看「并集里字段级合并后的那条」（merged）：它永远不会比本地或
+    // 远端任何一侧更差；只有相对远端确有改进（补上 playUrl/封面/标题/时长，
+    // 或内容不更差且更新时间更晚）才写进增量。
+    //
+    // 以前是拿本地那条直接比 updatedAt：B 机重解析出的空壳（无直链无封面、
+    // updatedAt=now）会被当「更新」推上去，覆盖远端原本能播的条目。
     final adds = <String, ShortVideo>{};
-    for (final video in localActive) {
+    for (final video in merged) {
       final existing = remoteByKey[video.key];
-      if (existing == null ||
-          video.updatedAt > existing.updatedAt ||
-          // 远端那条没封面、本地抓到了：只推这一条带封面的增量，别等
-          // updatedAt 再变一次，否则封面永远补不上去。
-          (existing.cover.isEmpty && video.cover.isNotEmpty)) {
+      if (existing == null || shortVideoImproves(video, existing)) {
         adds[video.key] = video;
       }
     }
