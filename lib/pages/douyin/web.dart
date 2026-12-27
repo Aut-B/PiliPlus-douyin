@@ -1551,6 +1551,19 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
         seen[h] = 1;
         arr.push(h);
       }
+      // 卡片可能不是 <a>（是带 onClick 的 div）：从页面 HTML 里扫合集链接兜底。
+      if (arr.length === 0) {
+        try {
+          var html = document.documentElement.innerHTML || '';
+          var re = /https?:\/\/www\.tiktok\.com\/@[^"'\s<>]+\/collection\/[^"'\s<>]+/g;
+          var m;
+          while ((m = re.exec(html)) && arr.length < 24) {
+            if (seen[m[0]]) continue;
+            seen[m[0]] = 1;
+            arr.push(m[0]);
+          }
+        } catch (e) {}
+      }
       if (arr.length > 0) {
         window.__kumoneCollections = arr;
       }
@@ -1565,6 +1578,22 @@ String driverJs(ShortVideoPlatform platform, {int knownCount = 0}) {
         var bodyText = (document.body.innerText || '');
         if (/出错了|很抱歉|Something went wrong|Please try again/i.test(bodyText)) {
           window.__kumoneFavError = true;
+          // 报错页上有「刷新」按钮：自动点一次（最多 2 次），很多情况刷新即恢复。
+          if ((window.__kumoneRetries || 0) < 2 && tries % 5 === 0) {
+            var btn = null;
+            var cands = document.querySelectorAll('button,[role="button"],a');
+            for (var bi = 0; bi < cands.length; bi++) {
+              var bt = norm(cands[bi].textContent);
+              if (bt === '\u5237\u65b0' || bt === 'retry' || bt === '\u91cd\u8bd5') {
+                btn = cands[bi];
+                break;
+              }
+            }
+            if (btn) {
+              window.__kumoneRetries = (window.__kumoneRetries || 0) + 1;
+              try { btn.click(); } catch (e) {}
+            }
+          }
         }
       } catch (e) {}
       // 页面自己发出过收藏接口请求（hook 里置位）就不再点，避免反复跳。

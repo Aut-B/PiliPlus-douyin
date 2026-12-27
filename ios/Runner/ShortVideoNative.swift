@@ -205,6 +205,10 @@ final class ShortVideoWebViewPlugin: NSObject, FlutterPlugin {
       self?.channel.invokeMethod(method, arguments: payload)
     }
     webController = controller
+    // 237 闪退根因：打开后 Dart 立刻发 `start`，若此时 `viewDidLoad` 还没跑，
+    // `webView`（隐式解包）为 nil，`startCollecting()` 读 `webView.url` 直接崩。
+    // 这里先把 view 建出来，保证 webView 一定存在。
+    controller.loadViewIfNeeded()
     let navigation = UINavigationController(rootViewController: controller)
     navigation.modalPresentationStyle = .fullScreen
     navigation.view.backgroundColor = .systemBackground
@@ -690,13 +694,17 @@ final class ShortVideoWebViewController: UIViewController {
     if autoStartAfterLogin {
       // 登录前点过「开始抓取」/自动开始：登录成功直接去收藏页开抓。
       autoStartAfterLogin = false
-      pendingStart = true
-      favoritesLoadRequested = false
-      loginFallbackLoaded = false
-      loginFallbackClicked = false
-      setStatus("登录成功，正在打开收藏页并自动抓取…")
-      load(favoritesURL)
-      return
+      autoStartRequested = true
+      if favoritesLoadCount < ShortVideoWebViewController.maxFavoritesLoads {
+        pendingStart = true
+        favoritesLoadRequested = true
+        favoritesLoadCount += 1
+        loginFallbackLoaded = false
+        loginFallbackClicked = false
+        setStatus("登录成功，正在打开收藏页并自动抓取…")
+        load(favoritesURL)
+        return
+      }
     }
     let current = (webView.url?.absoluteString ?? "").lowercased()
     let onPassport = current.contains("passport") || current.contains("sso")
@@ -875,7 +883,7 @@ final class ShortVideoWebViewController: UIViewController {
 
   @objc private func toggleCollecting() {
     if collecting {
-      stopCollecting(message: "已停止，收到 \(received) 段数据")
+      stopCollecting(message: "已停止：接口 \(received) 段，页面兜底 \(domIdsSent.count) 条")
     } else {
       startCollecting()
     }
@@ -893,6 +901,10 @@ final class ShortVideoWebViewController: UIViewController {
       guard let self, generation == self.loginStateProbeGeneration,
             !self.collecting else { return }
       if loggedIn {
+        if self.userStopped {
+          self.setStatus("已登录（已停止抓取，点右上角「开始抓取」可重新开始）")
+          return
+        }
         self.setStatus("已登录，自动开始抓取…")
         self.startCollecting()
         return
@@ -907,7 +919,8 @@ final class ShortVideoWebViewController: UIViewController {
   }
 
   private func load(_ urlString: String) {
-    guard let url = URL(string: urlString) else { return }
+    loadViewIfNeeded()
+    guard let webView = webView, let url = URL(string: urlString) else { return }
     webView.customUserAgent = userAgent
     var request = URLRequest(url: url)
     request.timeoutInterval = 30
@@ -930,26 +943,44 @@ final class ShortVideoWebViewController: UIViewController {
 
   private var favoritesLoadRequested = false
   private var autoStartAfterLogin = false
+  /// 自动开抓最多自动 load 收藏页几次（防「加载→没落到收藏页→再加载」死循环）。
+  private var favoritesLoadCount = 0
+  /// 用户/自动请求过开始抓取，等登录/页面就绪后继续。
+  private var autoStartRequested = false
+  /// 用户手动停止/自动收尾后置位：之后的页面加载不再自动开抓。
+  private var userStopped = false
+  private static let maxFavoritesLoads = 3
 
   func startCollecting() {
     guard !collecting else { return }
+    // 防止 view 还没加载就访问 webView（237 闪退根因）。
+    loadViewIfNeeded()
+    guard webView != nil else { return }
+    userStopped = false
     if isOnFavoritesPage {
       pendingStart = false
       beginCollecting()
       return
     }
-    pendingStart = true
+    autoStartRequested = true
     if favoritesLoadRequested { return }
+    if favoritesLoadCount >= ShortVideoWebViewController.maxFavoritesLoads {
+      autoStartRequested = false
+      setStatus("没能打开收藏页（已自动重试 \(favoritesLoadCount) 次），请点右上角刷新")
+      return
+    }
     ShortVideoCookies.hasSession(for: cookieDomainNeedle) { [weak self] loggedIn in
-      guard let self else { return }
+      guard let self, self.autoStartRequested, !self.collecting,
+            !self.favoritesLoadRequested else { return }
       if !loggedIn {
         // 未登录时不硬跳收藏页（会被弹回登录页）：等登录成功后自动开始。
-        self.pendingStart = false
         self.autoStartAfterLogin = true
         self.setStatus("未登录：请先登录，登录成功后自动开始抓取")
         return
       }
       self.favoritesLoadRequested = true
+      self.pendingStart = true
+      self.favoritesLoadCount += 1
       self.setStatus("正在打开收藏页，加载完自动开始抓取…")
       self.load(self.favoritesURL)
     }
@@ -969,6 +1000,7 @@ final class ShortVideoWebViewController: UIViewController {
   private var collectionIndex = 0
   private var collectionMode = false
   private var collectionDone = false
+  private var pageErrorNotified = false
 
   private func scheduleFavProbe() {
     favProbeTimer?.invalidate()
@@ -1023,12 +1055,18 @@ final class ShortVideoWebViewController: UIViewController {
           || href.contains("user/self") || href.contains("showTab=favor")
         let hit = (dict["hit"] as? Bool) ?? false
         let err = (dict["err"] as? Bool) ?? false
-        if onProfile && (clicked || self.collectionMode) && (!hit || err) {
+        if err && !self.pageErrorNotified && self.collecting {
+          self.pageErrorNotified = true
+          self.setStatus("TikTok 收藏页报错，改走页面兜底/合集抓取…")
+        }
+        // 页面报错时 driver 可能点不到收藏 tab，所以 err 也允许走 DOM 兜底
+        // （报错页不会有视频 tab 的卡片，不会误收自己的作品）。
+        if onProfile && (clicked || self.collectionMode || err) && (!hit || err) {
           self.collectDomIds()
         }
-        // 合集：收藏接口没命中（作品为空/报错）时点开合集逐个进入。
-        if onProfile && clicked && !hit && !self.collectionMode
-          && !self.collectionDone {
+        // 合集：收藏接口没命中（作品为空/报错）时逐个进入合集；不依赖
+        // 「收藏 tab 点到」——driver 自己会点合集子 tab 收集链接。
+        if onProfile && !hit && !self.collectionMode && !self.collectionDone {
           self.collectCollections()
         }
       }
@@ -1068,7 +1106,7 @@ final class ShortVideoWebViewController: UIViewController {
             let arr = try? JSONSerialization.jsonObject(with: data) as? [String],
             !arr.isEmpty
       else { return }
-      self.collectionQueue = arr
+      self.collectionQueue = Array(arr.prefix(12))
       self.collectionIndex = 0
       self.collectionMode = true
       self.enterNextCollection()
@@ -1080,7 +1118,7 @@ final class ShortVideoWebViewController: UIViewController {
       collectionMode = false
       collectionDone = true
       if collecting {
-        setStatus("合集抓取结束，收到 \(received) 段数据")
+        setStatus("合集抓取结束：接口 \(received) 段，页面兜底 \(domIdsSent.count) 条")
       }
       return
     }
@@ -1118,7 +1156,8 @@ final class ShortVideoWebViewController: UIViewController {
   """#
 
   private var isOnFavoritesPage: Bool {
-    guard let current = webView.url?.absoluteString else { return false }
+    guard let webView = webView,
+          let current = webView.url?.absoluteString else { return false }
     if favoritesURL.contains("/user/self") {
       return current.contains("/user/self") || current.contains("showTab=favorite")
     }
@@ -1140,8 +1179,11 @@ final class ShortVideoWebViewController: UIViewController {
     collectionIndex = 0
     collectionMode = false
     collectionDone = false
+    pageErrorNotified = false
     favoritesLoadRequested = false
     autoStartAfterLogin = false
+    autoStartRequested = false
+    favoritesLoadCount = 0
     setStatus("正在抓取…正在重新加载页面，让收藏接口重新请求一次")
     // 接口请求必须发生在监听装好之后。以前在加载完的页面上补装监听，
     // 页面早把收藏拉过了，于是永远收到 0 段——TikTok 收藏页是整页渲染，
@@ -1168,6 +1210,7 @@ final class ShortVideoWebViewController: UIViewController {
   func stopCollecting(message: String? = nil) {
     guard collecting else { return }
     collecting = false
+    userStopped = true
     startButton.title = "开始抓取"
     stopTimer()
     favProbeTimer?.invalidate()
@@ -1179,7 +1222,7 @@ final class ShortVideoWebViewController: UIViewController {
       "try{clearInterval(window.__kumoneDriver);window.__kumoneDriver=null;"
       + "localStorage.setItem('__kumoneArm','0');}catch(e){}"
     )
-    setStatus(message ?? "已停止，收到 \(received) 段数据")
+    setStatus(message ?? "已停止：接口 \(received) 段，页面兜底 \(domIdsSent.count) 条")
   }
 
   private func startTimer() {
@@ -1198,7 +1241,7 @@ final class ShortVideoWebViewController: UIViewController {
     guard collecting else { return }
     webView.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight);")
     if Date().timeIntervalSince(startedAt) > 180 {
-      stopCollecting(message: "抓取超时，收到 \(received) 段数据")
+      stopCollecting(message: "抓取超时：接口 \(received) 段，页面兜底 \(domIdsSent.count) 条")
       return
     }
     if received == lastCount {
@@ -1217,7 +1260,7 @@ final class ShortVideoWebViewController: UIViewController {
       return
     }
     if idleRounds >= 10 {
-      stopCollecting(message: "抓取完成，收到 \(received) 段数据")
+      stopCollecting(message: "抓取完成：接口 \(received) 段，页面兜底 \(domIdsSent.count) 条")
     }
   }
 
@@ -1289,8 +1332,9 @@ extension ShortVideoWebViewController: WKNavigationDelegate {
       if isOnFavoritesPage {
         beginCollecting()
       } else {
-        // 没落到收藏页（被重定向到登录/首页）：等登录成功后自动开始。
+        // 没落到收藏页（被重定向到登录/首页）：等登录成功后再自动开始。
         autoStartAfterLogin = true
+        reportLoginState()
       }
       return
     }

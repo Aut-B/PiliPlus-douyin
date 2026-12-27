@@ -559,26 +559,35 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
     _domTimer = Timer.periodic(const Duration(seconds: 6), (_) async {
       if (!mounted) return;
       try {
-        final raw = await controller.evaluateJavascript(source: domIdsJs());
-        final text = raw?.toString() ?? '';
-        if (text.isNotEmpty) {
-          final decoded = jsonDecode(text);
-          if (decoded is List) {
-            final fresh = <String>[];
-            for (final e in decoded) {
-              if (e is! String || e.isEmpty) continue;
-              final id = e.split('|').first;
-              if (id.isEmpty || !_domSent.add(id)) continue;
-              fresh.add(e);
-            }
-            if (fresh.isNotEmpty) {
-              _domLogged += fresh.length;
-              ShortVideoWeb.onDomIds?.call(fresh);
-              DiagProbe.event('dom-ids', <String, Object?>{
-                'platform': widget.platform.id,
-                'fresh': fresh.length,
-                'total': _domLogged,
-              });
+        // 只在「收藏页 / 合集页 / 页面报错」时收 DOM 卡片 id：主页视频 tab 也是
+        // /video/ 链接，不能把用户自己的作品当收藏收进来。
+        final guardRaw = await controller.evaluateJavascript(
+          source: "(window.__kumoneClickedTab || window.__kumoneFavError"
+              " || location.href.indexOf('/collection/') >= 0) ? '1' : '0'",
+        );
+        final allowed = guardRaw?.toString() == '1';
+        if (allowed) {
+          final raw = await controller.evaluateJavascript(source: domIdsJs());
+          final text = raw?.toString() ?? '';
+          if (text.isNotEmpty) {
+            final decoded = jsonDecode(text);
+            if (decoded is List) {
+              final fresh = <String>[];
+              for (final e in decoded) {
+                if (e is! String || e.isEmpty) continue;
+                final id = e.split('|').first;
+                if (id.isEmpty || !_domSent.add(id)) continue;
+                fresh.add(e);
+              }
+              if (fresh.isNotEmpty) {
+                _domLogged += fresh.length;
+                ShortVideoWeb.onDomIds?.call(fresh);
+                DiagProbe.event('dom-ids', <String, Object?>{
+                  'platform': widget.platform.id,
+                  'fresh': fresh.length,
+                  'total': _domLogged,
+                });
+              }
             }
           }
         }
