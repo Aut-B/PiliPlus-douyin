@@ -55,9 +55,48 @@ Future<String> cookieHeaderFor(String domain) async {
   }
 }
 
+/// 只读**单个平台域名**下的 cookie（不把 tiktok/douyin 混在一起判登录）。
+Future<String> _cookieHeaderForHost(String domain) async {
+  try {
+    final manager = web.CookieManager.instance();
+    final seen = <String>{};
+    final parts = <String>[];
+    for (final host in ['https://www.$domain', 'https://$domain']) {
+      final list = await manager.getCookies(url: web.WebUri(host));
+      for (final c in list) {
+        if (c.name.isEmpty) continue;
+        if (!seen.add(c.name)) continue;
+        parts.add('${c.name}=${c.value}');
+      }
+    }
+    return parts.join('; ');
+  } catch (_) {
+    return '';
+  }
+}
+
+/// 是否真的登录了：只认会话 cookie（与 iOS `ShortVideoCookies.sessionNames` 一致）。
+///
+/// 2026-12-30 BUG-239-01：抖音/TikTok 未登录也会下发 ttwid 等匿名 cookie，
+/// 以前用 `cookieLen > 0` 判登录 → 未登录被当成已登录，直连同步 45 秒后误报
+/// 「已登录但收藏接口没有返回条目」。现在只有出现非空会话 cookie 才算已登录。
+bool hasSessionCookie(String cookieHeader) {
+  if (cookieHeader.isEmpty) return false;
+  for (final pair in cookieHeader.split(';')) {
+    final idx = pair.indexOf('=');
+    if (idx <= 0) continue;
+    final name = pair.substring(0, idx).trim();
+    final value = pair.substring(idx + 1).trim();
+    if (value.isEmpty) continue;
+    if (const {'sessionid', 'sessionid_ss', 'sid_tt'}.contains(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// 把 cookie 写回 CookieManager（登录态在 App 内其它 WebView 之间共享）。
-Future<void> setCookieHeader(String domain, String cookie) async {
-  if (cookie.isEmpty) return;
+Future<void> setCookieHeader(String domain, String cookie) async {  if (cookie.isEmpty) return;
   try {
     final manager = web.CookieManager.instance();
     for (final pair in cookie.split(';')) {
@@ -154,6 +193,8 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   int _lastDirectCount = 0;
   int _lastDirectAtMs = 0;
   int _loggedInAtMs = 0;
+  /// 自动跳收藏页次数（最多 2 次，防止登录页 ↔ @me 来回跳）。
+  int _favoritesNavCount = 0;
   final Stopwatch _directSw = Stopwatch();
 
   static const int _maxScrollSteps = 90;
@@ -459,57 +500,68 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               // 不再自动跳转页面（上一版会来回跳，导致「进不了解析页/进不到账号主页」）。
               // 这里只做两件事：记录真实 URL + 登录态；若已登录就驱动收藏夹接口。
               var cookieLen = 0;
+              var loggedIn = false;
               try {
-                cookieLen = (await cookieHeaderFor(
-                      widget.platform.cookieDomainNeedle,
-                    ))
-                    .length;
+                final cookie = await _cookieHeaderForHost(
+                  widget.platform.cookieDomainNeedle,
+                );
+                cookieLen = cookie.length;
+                loggedIn = hasSessionCookie(cookie);
               } catch (_) {}
               DiagProbe.event('web-page-load', <String, Object?>{
                 'platform': widget.platform.id,
                 'expectedFavoritesUrl': widget.platform.favoritesUrl,
                 'finalUrl': cur.length > 200 ? cur.substring(0, 200) : cur,
                 'cookieLen': cookieLen,
+                'hasSession': loggedIn,
                 'isRoot': cur == widget.platform.homeUrl,
               });
               _controller = controller;
-              if (cookieLen > 0 && _loggedInAtMs == 0 && _directSw.isRunning) {
+              if (loggedIn && _loggedInAtMs == 0 && _directSw.isRunning) {
                 _loggedInAtMs = _directSw.elapsedMilliseconds;
               }
-              if (cookieLen == 0 && widget.autoStart) {
+              if (!loggedIn && widget.autoStart) {
                 ShortVideoWeb.onStatus?.call(
                   '直连同步：等待登录（在页面里登录后会自动抓取收藏）',
                 );
               }
-              if (cookieLen > 0 && _isFavoritesApiPlatform() && !isCollectionPage) {
-                // 已登录：先落到「我的主页」，再由 driver 点开「收藏」tab。
-                //
-                // 关键（2026-12-18）：用户一直能在网页端点开收藏，说明页面
-                // 自己会用它的 msToken/X-Bogus 去调 /api/favorite/item_list。
-                // 我们自己裸 fetch 拿不到（200 + 0 字节），必须让**页面自己**
-                // 发这个请求，hook 才抓得到。所以在 @me 页注入 driver。
-                if (!cur.contains('/@') && !cur.contains('favorites')) {
-                  await controller.loadUrl(
-                    urlRequest: web.URLRequest(
-                      url: web.WebUri(widget.platform.favoritesUrl),
-                      headers: {
-                        'User-Agent': widget.platform.mobileUserAgent,
-                        'Referer': widget.platform.referer,
-                      },
+              if (_isFavoritesApiPlatform() && !isCollectionPage) {
+                final onFavUrl =
+                    cur.contains('/@') || cur.contains('favorites');
+                if (!onFavUrl) {
+                  // 先落到「我的主页」：未登录时 TikTok 会把 @me 重定向到登录页，
+                  // 用户能直接看到登录入口。每个页面实例最多自动跳 2 次，防来回跳。
+                  if (_favoritesNavCount < 2) {
+                    _favoritesNavCount++;
+                    await controller.loadUrl(
+                      urlRequest: web.URLRequest(
+                        url: web.WebUri(widget.platform.favoritesUrl),
+                        headers: {
+                          'User-Agent': widget.platform.mobileUserAgent,
+                          'Referer': widget.platform.referer,
+                        },
+                      ),
+                    );
+                    return;
+                  }
+                } else if (loggedIn) {
+                  // 已登录：先落到「我的主页」，再由 driver 点开「收藏」tab。
+                  //
+                  // 关键（2026-12-18）：用户一直能在网页端点开收藏，说明页面
+                  // 自己会用它的 msToken/X-Bogus 去调 /api/favorite/item_list。
+                  // 我们自己裸 fetch 拿不到（200 + 0 字节），必须让**页面自己**
+                  // 发这个请求，hook 才抓得到。所以在 @me 页注入 driver。
+                  await controller.evaluateJavascript(
+                    source: driverJs(
+                      widget.platform,
+                      knownCount: widget.knownCount,
                     ),
                   );
-                  return;
-                }
-                await controller.evaluateJavascript(
-                  source: driverJs(
-                    widget.platform,
-                    knownCount: widget.knownCount,
-                  ),
-                );
-                // 注入 driver 后启动收藏 tab 探针（与 iOS favProbe 同名同字段）。
-                _startFavProbe();
-                if (widget.autoStart) {
-                  ShortVideoWeb.onStatus?.call('直连同步：已登录，正在抓取收藏…');
+                  // 注入 driver 后启动收藏 tab 探针（与 iOS favProbe 同名同字段）。
+                  _startFavProbe();
+                  if (widget.autoStart) {
+                    ShortVideoWeb.onStatus?.call('直连同步：已登录，正在抓取收藏…');
+                  }
                 }
               }
               await controller.evaluateJavascript(
