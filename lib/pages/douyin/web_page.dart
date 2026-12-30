@@ -621,13 +621,18 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                     );
                     return;
                   }
-                } else if (loggedIn) {
-                  // 已登录：先落到「我的主页」，再由 driver 点开「收藏」tab。
+                } else {
+                  // 已落到「我的主页」：注入 driver + 起收藏 tab 探针。
                   //
                   // 关键（2026-12-18）：用户一直能在网页端点开收藏，说明页面
-                  // 自己会用它的 msToken/X-Bogus 去调 /api/favorite/item_list。
-                  // 我们自己裸 fetch 拿不到（200 + 0 字节），必须让**页面自己**
-                  // 发这个请求，hook 才抓得到。所以在 @me 页注入 driver。
+                  // 自己会用它的 msToken/X-Bogus 去调收藏接口。我们自己裸 fetch
+                  // 拿不到（200 + 0 字节），必须让**页面自己**发这个请求，
+                  // hook 才抓得到。
+                  //
+                  // 注意：**不要用 loggedIn 当门槛**。登录是在页面里手动完成的，
+                  // 不会触发 onLoadStop —— 如果这里等「已登录」才起探针，
+                  // 用户在页面里登录完就再也没人触发抓取了（2026-12-31 实测：
+                  // 「已登录但收藏接口没有返回条目」就是这么来的）。
                   await controller.evaluateJavascript(
                     source: driverJs(
                       widget.platform,
@@ -635,21 +640,11 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                     ),
                   );
                   // 注入 driver 后启动收藏 tab 探针（与 iOS favProbe 同名同字段）。
+                  // 探针同时负责：页面一出现身份就把收藏接口打起来。
                   _startFavProbe();
-                  if (widget.autoStart) {
+                  if (widget.autoStart && loggedIn) {
                     ShortVideoWeb.onStatus?.call('直连同步：已登录，正在抓取收藏…');
                   }
-                  // 直接把收藏接口打起来（2026-12-31 修正）。
-                  //
-                  // `__ppFavPump` 之前只**定义**在 hook 脚本里，从来没被调用过
-                  // ——所以「接口没有返回条目」是真的：请求压根没发出去。
-                  // driver 那套「点收藏 tab」在 TikTok 网页端也不成立：
-                  // 移动版页面根本没有 Favorites tab（实测只有
-                  // Videos/Liked/Reposts/Private），桌面版才有。
-                  // 所以改成：登录确认后直接在页面上下文里翻页拉接口。
-                  await controller.evaluateJavascript(
-                    source: 'window.__ppFavPump && window.__ppFavPump();',
-                  );
                 }
               }
               await controller.evaluateJavascript(
