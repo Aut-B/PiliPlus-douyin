@@ -319,9 +319,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     isFullScreen.value = false;
     if (showWindowTitleBar) window.titleBarStyle = .normal;
     window
+      ..aspectRatio = 0
       ..minimumSize = DeviceUtils.desktopMinSize
-      ..bounds = _lastWindowBounds
-      ..aspectRatio = 0;
+      ..bounds = _lastWindowBounds;
     setAlwaysOnTop(false, window: window);
   }
 
@@ -1765,9 +1765,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
-  bool get isCompleted =>
-      videoPlayerController!.state.completed ||
-      durationInMilliseconds - positionInMilliseconds <= 50;
+  bool get isCompleted {
+    // The overlay can rebuild before the native player exists or after disposal.
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return false;
+    return player.state.completed ||
+        (durationInMilliseconds > 0 &&
+            durationInMilliseconds - player.state.position.inMilliseconds <=
+                50);
+  }
 
   void toggleDanmaku() {
     final newVal = !enableShowDanmakuAdaptive.value;
@@ -1784,10 +1790,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
     if (!isLive && isCompleted) {
-      await videoPlayerController!.seek(Duration.zero);
-      await videoPlayerController!.play();
-    } else if (videoPlayerController!.state.playing) {
+      await player.seek(Duration.zero);
+      if (_videoPlayerController != player || player.disposed) return;
+      await player.play();
+    } else if (player.state.playing) {
       await pause();
     } else {
       await play(hideControls: false);

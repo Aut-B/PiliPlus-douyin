@@ -19,6 +19,7 @@ import 'package:PiliPlus/pages/fav_detail/controller.dart';
 import 'package:PiliPlus/pages/douyin/unified_favorites.dart';
 import 'package:PiliPlus/pages/fav_detail/widget/fav_video_card.dart';
 import 'package:PiliPlus/utils/bili_utils.dart';
+import 'package:PiliPlus/utils/extension/theme_ext.dart';
 import 'package:PiliPlus/utils/grid.dart';
 import 'package:PiliPlus/utils/request_utils.dart';
 import 'package:PiliPlus/utils/share_utils.dart';
@@ -434,7 +435,7 @@ class _FavDetailPageState extends State<FavDetailPage>
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: theme.textTheme.titleMedium!.fontSize,
-                                fontWeight: FontWeight.bold,
+                                fontWeight: theme.bold,
                               ),
                             ),
                           ),
