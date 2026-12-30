@@ -424,16 +424,31 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
             text.isNotEmpty ? jsonDecode(text) as Map<String, dynamic> : null;
         if (map == null) return;
         // 登录是在页面里手动完成的，不会触发 onLoadStop。所以这里除了采样，
-        // 还要负责「页面一出现身份就把收藏接口打起来」。
-        if (_captured == 0 && !_favPumpStarted) {
-          final identity = await _readPageIdentity(c);
-          if (identity) {
-            _favPumpStarted = true;
+        // 还要负责把收藏接口打起来。
+        //
+        // 触发条件用「有会话 cookie」，**不用**页面身份：实测 TikTok 的
+        // @me 页面（含未登录/边缘缓存的那份）都带着同一个 userInfo，
+        // 身份不能当「已登录」的正面证据；cookie 有值才是「值得一试」。
+        // 真没登录的话，接口会回空体 → 下面按「登录已失效」收尾。
+        //
+        // 每一轮都允许重打一次（reset + pump）：用户可能在页面里晚一点才
+        // 登录，那时 cookie 才算真正有效。
+        if (_captured == 0) {
+          final cookie = await _cookieHeaderForHost(
+            widget.platform.cookieDomainNeedle,
+          );
+          if (hasSessionCookie(cookie)) {
             try {
+              if (_favPumpStarted) {
+                await c.evaluateJavascript(
+                  source: 'window.__ppFavReset && window.__ppFavReset();',
+                );
+              }
               await c.evaluateJavascript(
                 source: 'window.__ppFavPump && window.__ppFavPump();',
               );
             } catch (_) {}
+            _favPumpStarted = true;
           }
         }
         // 收藏接口回空体（会话失效/未登录）→ 立刻把结论换成「登录已失效」，
@@ -797,19 +812,28 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   /// 判据来自实测：未登录的 `@me` 页面没有 `userInfo.user.nickname`，
   /// 登录后才有。这是比 cookie 更硬的登录信号。
   ///
+  /// TikTok 的结构化数据是 `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"
+  /// type="application/json">` 里的一段 JSON，**不是 window 全局变量**。
+  /// 真实路径（实测）：
+  ///   __DEFAULT_SCOPE__["webapp.user-detail"].userInfo.user.{uniqueId,nickname}
+  /// 注意 `webapp.user-detail` 是**扁平键**（不是嵌套的 webapp["user-detail"]），
+  /// 而且外面还包一层 `__DEFAULT_SCOPE__`。
+  ///
   /// 返回是否读到身份。
   Future<bool> _readPageIdentity(web.InAppWebViewController controller) async {
     try {
       final raw = await controller.evaluateJavascript(
         source:
-            '(function(){try{var u=(window.__UNIVERSAL_DATA_FOR_REHYDRATION__'
-            '&&window.__UNIVERSAL_DATA_FOR_REHYDRATION__.webapp'
-            '&&window.__UNIVERSAL_DATA_FOR_REHYDRATION__.webapp'
-            '.["user-detail"]&&window.__UNIVERSAL_DATA_FOR_REHYDRATION__'
-            '.webapp["user-detail"].userInfo&&'
-            'window.__UNIVERSAL_DATA_FOR_REHYDRATION__.webapp'
-            '.["user-detail"].userInfo.user)||null;'
-            'var n=(u&&u.nickname)||"";var id=(u&&u.uniqueId)||"";'
+            '(function(){try{'
+            'var el=document.getElementById('
+            "'__UNIVERSAL_DATA_FOR_REHYDRATION__');"
+            'if(!el||!el.textContent){return JSON.stringify({nickname:"",uniqueId:""});}'
+            'var root=JSON.parse(el.textContent);'
+            'var scope=root.__DEFAULT_SCOPE__||root;'
+            'var d=scope["webapp.user-detail"]||scope.webapp;'
+            'var u=(d&&d.userInfo&&d.userInfo.user)||null;'
+            'if(!u){return JSON.stringify({nickname:"",uniqueId:""});}'
+            'var n=(u.nickname)||"";var id=(u.uniqueId)||"";'
             'return JSON.stringify({nickname:String(n),uniqueId:String(id)});'
             '}catch(e){return JSON.stringify({nickname:"",uniqueId:""});}})()',
       );
@@ -964,6 +988,11 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   var favCursor = 0;
   var favRunning = false;
   var favDone = false;
+  // 空响应重试次数：会话可能刚过期，页面重新登录后 cookie 会刷新，
+  // 重试几次能救回来（用户手动登录后不会触发 onLoadStop，只能靠重试）。
+  var favEmptyTries = 0;
+  var FAV_MAX_EMPTY_TRIES = 3;
+  var favPathIdx = 0;
   // 两个接口都试：TikTok 现在用 collect/item_list，老路径 favorite/item_list
   // 仍可能命中（不同地区/版本）。先 hit 的那个拿到数据就停。
   var FAV_PATHS = [
@@ -974,9 +1003,10 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
     if (favRunning || favDone) return;
     favRunning = true;
     favCursor = 0;
-    var pathIdx = 0;
+    favEmptyTries = 0;
+    favPathIdx = 0;
     function step() {
-      var base = FAV_PATHS[pathIdx] || FAV_PATHS[0];
+      var base = FAV_PATHS[favPathIdx] || FAV_PATHS[0];
       var u = location.origin + base + favCursor;
       fetch(u, {credentials: 'include'}).then(function (r) {
         return r.text().then(function (t) {
@@ -986,6 +1016,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
           var got = j && (j.itemList || j.item_list || j.itemStruct);
           if (got && got.length) {
             // 这个接口有数据：把游标往后翻。
+            favEmptyTries = 0;
             if (j.hasMore) {
               favCursor = j.cursor || (favCursor + 30);
               setTimeout(step, 1200);
@@ -996,9 +1027,18 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
             return;
           }
           // 空体：换下一个接口试；两个都空才算这次没数据。
-          if (pathIdx + 1 < FAV_PATHS.length) {
-            pathIdx++;
+          if (favPathIdx + 1 < FAV_PATHS.length) {
+            favPathIdx++;
             setTimeout(step, 300);
+            return;
+          }
+          // 两个接口都空：会话多半还没就绪（用户刚在页面里登录，cookie 还没
+          // 落到请求头里）。重试几次再放弃。
+          favEmptyTries++;
+          if (favEmptyTries < FAV_MAX_EMPTY_TRIES) {
+            favPathIdx = 0;
+            favCursor = 0;
+            setTimeout(step, 2500);
             return;
           }
           favRunning = false;
@@ -1007,6 +1047,15 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
       }).catch(function () { favRunning = false; });
     }
     step();
+  };
+  // 允许重新拉一次：用户可能在页面里晚一点才登录（登录是手动完成的，
+  // 不会触发 onLoadStop），这时要能把刚才「空响应」的一轮重置掉再打。
+  window.__ppFavReset = function () {
+    favDone = false;
+    favRunning = false;
+    favCursor = 0;
+    favEmptyTries = 0;
+    favPathIdx = 0;
   };
 })();
 ''';
