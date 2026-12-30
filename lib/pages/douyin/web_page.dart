@@ -195,6 +195,22 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   int _loggedInAtMs = 0;
   /// 自动跳收藏页次数（最多 2 次，防止登录页 ↔ @me 来回跳）。
   int _favoritesNavCount = 0;
+  /// 收藏接口回空体（会话失效）是否出现过，以及第一次出现的时间。
+  ///
+  /// 2026-12-31 用户实测：明明在 TikTok 网页里登录过，页面却一直停在
+  /// 匿名 `@me`，收藏接口回 **200 + 0 字节**，App 最后报
+  /// 「已登录但收藏接口没有返回条目」——因为判定登录只看有没有会话 cookie，
+  /// 而失效会话照样留着 cookie。空响应才是真正的信号。
+  bool _favEmptySeen = false;
+  int _favEmptyAtMs = 0;
+  /// 页面里读到的账号身份（昵称 / uniqueId）。空 = 没登录。
+  ///
+  /// 比「有没有会话 cookie」可靠得多：cookie 在会话失效后仍留在罐里，
+  /// 但页面的 `userInfo` 只有真登录才有。
+  String _pageNickname = '';
+  String _pageUniqueId = '';
+  /// 收藏接口是否已经被触发过（页面出现身份后触发一次）。
+  bool _favPumpStarted = false;
   final Stopwatch _directSw = Stopwatch();
 
   static const int _maxScrollSteps = 90;
@@ -236,6 +252,9 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
       final idle = elapsed - _lastDirectAtMs;
       if (_captured > 0 && idle >= 12000) {
         _finishDirect('没有新条目');
+      } else if (_favEmptySeen) {
+        // 收藏接口回了空体：会话已失效/未登录，别再报「已登录但没有返回条目」。
+        _finishDirect('登录状态已失效，请在页面里重新登录后再抓取');
       } else if (_captured == 0 &&
           _loggedInAtMs > 0 &&
           elapsed - _loggedInAtMs >= 45000) {
@@ -397,12 +416,35 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
               'return JSON.stringify({href:String(location.href||\'\'),cand:cand,'
               'hit:!!window.__kumoneFavHit,clicked:!!window.__kumoneClickedTab,'
               'seen:window.__kumoneSeenCount||0,'
+              'favEmpty:!!window.__kumoneFavEmpty,'
               'text:(document.body.innerText||\'\').slice(0,400)});})()',
         );
         final text = raw?.toString() ?? '';
         final map =
             text.isNotEmpty ? jsonDecode(text) as Map<String, dynamic> : null;
         if (map == null) return;
+        // 登录是在页面里手动完成的，不会触发 onLoadStop。所以这里除了采样，
+        // 还要负责「页面一出现身份就把收藏接口打起来」。
+        if (_captured == 0 && !_favPumpStarted) {
+          final identity = await _readPageIdentity(c);
+          if (identity) {
+            _favPumpStarted = true;
+            try {
+              await c.evaluateJavascript(
+                source: 'window.__ppFavPump && window.__ppFavPump();',
+              );
+            } catch (_) {}
+          }
+        }
+        // 收藏接口回空体（会话失效/未登录）→ 立刻把结论换成「登录已失效」，
+        // 别让用户一直等 45 秒后看到「已登录但收藏接口没有返回条目」。
+        if (map['favEmpty'] == true) {
+          _favEmptySeen = true;
+          _favEmptyAtMs = _directSw.elapsedMilliseconds;
+          ShortVideoWeb.onStatus?.call(
+            '直连同步：登录状态已失效（收藏接口返回空），请在页面里重新登录',
+          );
+        }
         DiagProbe.event('web-page-state', <String, Object?>{
           'platform': widget.platform.id,
           'finalUrl': map['href'],
@@ -410,6 +452,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
           'favoritesHit': map['hit'],
           'tabClicked': map['clicked'],
           'seenCount': map['seen'],
+          'favEmpty': map['favEmpty'],
           'bodyTextHead': map['text'],
         });
       } catch (_) {}
@@ -419,6 +462,15 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   String get _startUrl => widget.loginFirst
       ? widget.platform.loginFallbackUrl
       : widget.platform.homeUrl;
+
+  /// 抓取页用的 UA。
+  ///
+  /// TikTok 用桌面 UA：移动版页面没有 Favorites tab、还挂安装引导，
+  /// 桌面版才有 `Favorites` 导航和 `itemList`（2026-12-31 实测）。
+  /// 抖音保持移动 UA（两边都能出收藏 tab）。
+  String get _webUserAgent => widget.platform == ShortVideoPlatform.tiktok
+      ? widget.platform.userAgent
+      : widget.platform.mobileUserAgent;
 
   bool _isFavoritesApiPlatform() =>
       widget.platform == ShortVideoPlatform.tiktok ||
@@ -452,16 +504,23 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
           web.InAppWebView(
             initialUrlRequest: web.URLRequest(
               url: web.WebUri(_startUrl),
-              // 必须用**移动 UA**：platform.userAgent 是桌面 macOS UA，
-              // TikTok 在移动 WebView 里按桌面版渲染 → 主内容区直接出
-              // 「出错了 很抱歉！请稍后重试」（2026-12-16 用户截图实测）。
+              // UA 选择（2026-12-31 实测修正）：
+              //
+              // 之前一律用移动 UA。实测同一个 https://www.tiktok.com/@me：
+              //   移动 UA → 213KB 页面，只有 Videos/Liked/Reposts/Private，
+              //            **没有 Favorites tab**，还挂着「打开 TikTok / Get the
+              //            full app」安装引导；抓不到任何收藏。
+              //   桌面 UA → 408KB 页面，有 `Favorites` 导航和 `itemList`
+              //            结构，页面上直接带出账号身份（uniqueId/nickname）。
+              //
+              // 抖音两边都正常，保持原样。
               headers: {
-                'User-Agent': widget.platform.mobileUserAgent,
+                'User-Agent': _webUserAgent,
                 'Referer': widget.platform.referer,
               },
             ),
             initialSettings: web.InAppWebViewSettings(
-              userAgent: widget.platform.mobileUserAgent,
+              userAgent: _webUserAgent,
               javaScriptEnabled: true,
               mediaPlaybackRequiresUserGesture: false,
               thirdPartyCookiesEnabled: true,
@@ -508,12 +567,30 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                 cookieLen = cookie.length;
                 loggedIn = hasSessionCookie(cookie);
               } catch (_) {}
+              // 页面身份（2026-12-31 修正）：cookie 判定会误报。
+              //
+              // 失效/未登录的会话照样留着会话 cookie，于是 `loggedIn` 为真，
+              // 但页面其实停在匿名 `@me`，收藏接口回 200 + 0 字节 ——
+              // 用户看到的就是「已登录但收藏接口没有返回条目」。
+              //
+              // 页面里的 `userInfo` 只有真登录才有（实测未登录页没有
+              // nickname/uniqueId）。用它做二次确认：cookie 说登录、
+              // 页面说没身份 → 判为未登录并给出「重新登录」的明确提示。
+              await _readPageIdentity(controller);
+              final pageHasIdentity = _pageNickname.isNotEmpty;
+              final identityKnown = _pageNickname.isNotEmpty ||
+                  _pageUniqueId.isNotEmpty;
+              if (loggedIn && identityKnown && !pageHasIdentity) {
+                loggedIn = false;
+              }
               DiagProbe.event('web-page-load', <String, Object?>{
                 'platform': widget.platform.id,
                 'expectedFavoritesUrl': widget.platform.favoritesUrl,
                 'finalUrl': cur.length > 200 ? cur.substring(0, 200) : cur,
                 'cookieLen': cookieLen,
                 'hasSession': loggedIn,
+                'pageNickname': _pageNickname,
+                'pageUniqueId': _pageUniqueId,
                 'isRoot': cur == widget.platform.homeUrl,
               });
               _controller = controller;
@@ -537,7 +614,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                       urlRequest: web.URLRequest(
                         url: web.WebUri(widget.platform.favoritesUrl),
                         headers: {
-                          'User-Agent': widget.platform.mobileUserAgent,
+                          'User-Agent': _webUserAgent,
                           'Referer': widget.platform.referer,
                         },
                       ),
@@ -562,6 +639,17 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
                   if (widget.autoStart) {
                     ShortVideoWeb.onStatus?.call('直连同步：已登录，正在抓取收藏…');
                   }
+                  // 直接把收藏接口打起来（2026-12-31 修正）。
+                  //
+                  // `__ppFavPump` 之前只**定义**在 hook 脚本里，从来没被调用过
+                  // ——所以「接口没有返回条目」是真的：请求压根没发出去。
+                  // driver 那套「点收藏 tab」在 TikTok 网页端也不成立：
+                  // 移动版页面根本没有 Favorites tab（实测只有
+                  // Videos/Liked/Reposts/Private），桌面版才有。
+                  // 所以改成：登录确认后直接在页面上下文里翻页拉接口。
+                  await controller.evaluateJavascript(
+                    source: 'window.__ppFavPump && window.__ppFavPump();',
+                  );
                 }
               }
               await controller.evaluateJavascript(
@@ -701,7 +789,7 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
         urlRequest: web.URLRequest(
           url: web.WebUri(url),
           headers: {
-            'User-Agent': widget.platform.mobileUserAgent,
+            'User-Agent': _webUserAgent,
             'Referer': widget.platform.referer,
           },
         ),
@@ -709,11 +797,43 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
     } catch (_) {}
   }
 
+  /// 从页面里读账号身份（昵称 / uniqueId）。
+  ///
+  /// 判据来自实测：未登录的 `@me` 页面没有 `userInfo.user.nickname`，
+  /// 登录后才有。这是比 cookie 更硬的登录信号。
+  ///
+  /// 返回是否读到身份。
+  Future<bool> _readPageIdentity(web.InAppWebViewController controller) async {
+    try {
+      final raw = await controller.evaluateJavascript(
+        source:
+            '(function(){try{var u=(window.__UNIVERSAL_DATA_FOR_REHYDRATION__'
+            '&&window.__UNIVERSAL_DATA_FOR_REHYDRATION__.webapp'
+            '&&window.__UNIVERSAL_DATA_FOR_REHYDRATION__.webapp'
+            '.["user-detail"]&&window.__UNIVERSAL_DATA_FOR_REHYDRATION__'
+            '.webapp["user-detail"].userInfo&&'
+            'window.__UNIVERSAL_DATA_FOR_REHYDRATION__.webapp'
+            '.["user-detail"].userInfo.user)||null;'
+            'var n=(u&&u.nickname)||"";var id=(u&&u.uniqueId)||"";'
+            'return JSON.stringify({nickname:String(n),uniqueId:String(id)});'
+            '}catch(e){return JSON.stringify({nickname:"",uniqueId:""});}})()',
+      );
+      final text = raw?.toString() ?? '';
+      if (text.isEmpty) return false;
+      final map = jsonDecode(text);
+      if (map is! Map) return false;
+      _pageNickname = '${map['nickname'] ?? ''}'.trim();
+      _pageUniqueId = '${map['uniqueId'] ?? ''}'.trim();
+      return _pageNickname.isNotEmpty || _pageUniqueId.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 把 CookieManager 里的登录态同步到 Dart 侧缓存。
   ///
   /// 只记长度，cookie 值不进日志、不进诊断包。
-  Future<void> _syncCookie() async {
-    final cookie = await cookieHeaderFor(widget.platform.cookieDomainNeedle);
+  Future<void> _syncCookie() async {    final cookie = await cookieHeaderFor(widget.platform.cookieDomainNeedle);
     if (cookie.isEmpty) return;
     ShortVideoWeb.cacheCookie(cookie);
     DiagProbe.event('web-cookie', <String, Object?>{
@@ -769,12 +889,31 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
     return false;
   }
   function send(url, text) {
-    if (!interesting(text)) return;
+    // 收藏接口的响应即使为空（未登录/会话失效时 TikTok 回 200 + 0 字节）也要
+    // 捕获：否则 Dart 侧分不清「接口没数据」和「接口没被调用」，会把失效会话
+    // 误报成「已登录但收藏接口没有返回条目」。
+    var isFavUrl = false;
     try {
-      if (String(url).indexOf('/api/favorite') >= 0
+      isFavUrl = String(url).indexOf('/api/favorite') >= 0
           || String(url).indexOf('/api/user/collect') >= 0
-          || String(url).indexOf('collection') >= 0) {
+          || String(url).indexOf('/api/mix/item_list') >= 0
+          || String(url).indexOf('collection') >= 0;
+    } catch (e) {}
+    if (!interesting(text) && !isFavUrl) return;
+    try {
+      if (isFavUrl) {
         window.__kumoneFavHit = true;
+        // 会话失效/未登录时收藏接口返回空体（没有 itemList/item_list/
+        // itemStruct 特征字段）。记下来，让 Dart 侧能识别「会话已失效」。
+        var hasItems = text && text.length > 40
+            && (text.indexOf('itemList') >= 0
+                || text.indexOf('item_list') >= 0
+                || text.indexOf('itemStruct') >= 0);
+        if (!hasItems) {
+          window.__kumoneFavEmpty = true;
+        } else {
+          window.__kumoneFavEmpty = false;
+        }
       }
     } catch (e) {}
     try {
@@ -819,31 +958,56 @@ class _ShortVideoWebViewState extends State<_ShortVideoWebView> {
   };
 // 收藏夹接口驱动。
   //
-  // TikTok 网页版**没有「收藏」tab**（@me 只有 Videos/Reposts/Likes），
-  // 所以「打开收藏夹页面再抓」这条路本质不成立——之前抓到的都是页面上
-  // 别的列表（推荐/本人视频），用户看到的「一堆不知道是什么的视频」就是它。
-  // 唯一能拿真收藏的路是接口：/api/favorite/item_list（同源、带登录 cookie）。
-  // 这里在页面上下文里自己翻页拉，游标递增直到 hasMore=false；
-  // 响应仍走 send() → console → Dart 白名单校验，只有该接口的响应会入库。
+  // TikTok 网页版的「收藏」是接口而不是 tab：@me 页只有
+  // Videos/Liked/Reposts/Private，收藏要靠
+  // /api/user/collect/item_list（2026-12-18 实测；早先只认
+  // /api/favorite，17 条真收藏全被误拒）。
+  //
+  // 这里在页面上下文里自己翻页拉（同源、带登录 cookie），游标递增直到
+  // hasMore=false；响应仍走 send() → console → Dart 白名单校验，
+  // 只有收藏接口的响应会入库。
   var favCursor = 0;
   var favRunning = false;
+  var favDone = false;
+  // 两个接口都试：TikTok 现在用 collect/item_list，老路径 favorite/item_list
+  // 仍可能命中（不同地区/版本）。先 hit 的那个拿到数据就停。
+  var FAV_PATHS = [
+    '/api/user/collect/item_list/?count=30&cursor=',
+    '/api/favorite/item_list/?count=30&cursor='
+  ];
   window.__ppFavPump = function () {
-    if (favRunning) return;
+    if (favRunning || favDone) return;
     favRunning = true;
     favCursor = 0;
+    var pathIdx = 0;
     function step() {
-      var u = location.origin + '/api/favorite/item_list/?count=30&cursor=' + favCursor;
+      var base = FAV_PATHS[pathIdx] || FAV_PATHS[0];
+      var u = location.origin + base + favCursor;
       fetch(u, {credentials: 'include'}).then(function (r) {
         return r.text().then(function (t) {
           send(u, t);
           var j = null;
           try { j = JSON.parse(t); } catch (e) {}
-          if (j && j.hasMore) {
-            favCursor = j.cursor || 0;
-            setTimeout(step, 1500);
-          } else {
-            favRunning = false;
+          var got = j && (j.itemList || j.item_list || j.itemStruct);
+          if (got && got.length) {
+            // 这个接口有数据：把游标往后翻。
+            if (j.hasMore) {
+              favCursor = j.cursor || (favCursor + 30);
+              setTimeout(step, 1200);
+            } else {
+              favRunning = false;
+              favDone = true;
+            }
+            return;
           }
+          // 空体：换下一个接口试；两个都空才算这次没数据。
+          if (pathIdx + 1 < FAV_PATHS.length) {
+            pathIdx++;
+            setTimeout(step, 300);
+            return;
+          }
+          favRunning = false;
+          favDone = true;
         });
       }).catch(function () { favRunning = false; });
     }

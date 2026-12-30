@@ -391,7 +391,27 @@ abstract final class ShortVideoSync {
         'shortvideo_delta.json';
   }
 
+  /// WebDAV client 缓存：一次同步要读快照 + 读增量 + 写增量，
+  /// 以前每一步都新建一个 client 并跑一遍 `mkdirAll`（PROPFIND + MKCOL），
+  /// 移动网络下 12 秒 connect timeout 必然踩线——用户实测点同步直接报
+  /// 「同步失败：DioException [connection timeout] 0:00:12」。
+  ///
+  /// 现在：同一套账号配置复用同一个 client，目录也只探一次。
+  static webdav.Client? _clientCache;
+  static String _clientCacheKey = '';
+
+  /// 连接超时。WebDAV 服务在移动网络 + 跨境线路下握手经常要十几秒，
+  /// 12 秒太紧（上游的 WebDAV 设置页也用 12 秒，但那是单次操作；
+  /// 我们一次同步是连续几次请求，首个握手慢就会被后面全部拖死）。
+  static const int _connectTimeoutMs = 30000;
+  static const int _ioTimeoutMs = 60000;
+
   static Future<webdav.Client> _client() async {
+    final key = '${Pref.webdavUri}\u0000${Pref.webdavUsername}\u0000'
+        '${Pref.webdavDirectory}';
+    final cached = _clientCache;
+    if (cached != null && _clientCacheKey == key) return cached;
+
     final client =
         webdav.newClient(
             Pref.webdavUri,
@@ -399,13 +419,27 @@ abstract final class ShortVideoSync {
             password: Pref.webdavPassword,
           )
           ..setHeaders({'accept-charset': 'utf-8'})
-          ..setConnectTimeout(12000)
-          ..setReceiveTimeout(12000)
-          ..setSendTimeout(12000);
+          ..setConnectTimeout(_connectTimeoutMs)
+          ..setReceiveTimeout(_ioTimeoutMs)
+          ..setSendTimeout(_ioTimeoutMs);
     final path = remotePath;
     final dir = path.substring(0, path.lastIndexOf('/'));
-    await client.mkdirAll(dir);
+    try {
+      await client.mkdirAll(dir);
+    } catch (e) {
+      // 目录多半已经存在（MKCOL 对已存在目录会报错）。这里失败不该让整个
+      // 同步失败：真正的读/写在后面，失败会自己报出来。
+      debugPrint('[fav-sync] mkdirAll($dir) failed, continue: $e');
+    }
+    _clientCache = client;
+    _clientCacheKey = key;
     return client;
+  }
+
+  /// 配置变了就把缓存的 client 丢掉（换账号 / 换目录）。
+  static void invalidateClientCache() {
+    _clientCache = null;
+    _clientCacheKey = '';
   }
 
   /// 远端还没有文件时返回 null（不是错误）。
