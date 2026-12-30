@@ -5,6 +5,7 @@ import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart'
     show AudioItem, VideoItem;
 import 'package:PiliPlus/pages/douyin/cache.dart';
+import 'package:PiliPlus/pages/douyin/device.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
@@ -274,6 +275,20 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
     final age = nowMs / 1000 - video.updatedAt;
     fresh = video.updatedAt > 0 && age >= 0 && age < 30 * 60;
   }
+  // 地址没过期也不等于「这台设备能用」：TikTok 的直链和解析它的那台设备的
+  // 会话 cookie 绑死（实测换会话就是 403）。别的设备同步过来的地址如果
+  // 直接走 fresh-direct，就是黑屏 → 等首帧看门狗 4~8 秒才重解析。
+  // 这里先判归属：不是本机解析的就不算 fresh，直接走本机重解析。
+  final bool urlUsableHere = video.urlUsableHere(ShortVideoDevice.id);
+  if (video.playUrl.isNotEmpty && !urlUsableHere) {
+    // 同步过来的条目：地址是别的设备解析的（或旧数据没记归属）。
+    // 不直接播，交给下面的本机重解析；这条诊断就是真机复验时的证据。
+    DiagProbe.event('url-foreign-device', <String, Object?>{
+      'key': video.key,
+      'urlDevice': video.playUrlDevice,
+      'mine': ShortVideoDevice.id,
+    });
+  }
   // 新鲜的签名直链直接播，不要先绕一次网络解析。
   //
   // 例外：TikTok 条目如果连时长都没有（早期导入的 0 / 几百毫秒），这条地址
@@ -285,7 +300,10 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
   final playUa = playbackUserAgentFor(platform);
   final bool legacyUnverifiable = platform == ShortVideoPlatform.tiktok &&
       video.durationMs <= 1000;
-  if (fresh && video.playUrl.isNotEmpty && !legacyUnverifiable) {
+  if (fresh &&
+      urlUsableHere &&
+      video.playUrl.isNotEmpty &&
+      !legacyUnverifiable) {
     ShortVideoPlayStats.noteNetwork(
       video.key,
       tiktok: platform == ShortVideoPlatform.tiktok,
@@ -382,7 +400,9 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       );
     }
   }
-  if (video.playUrl.isNotEmpty) {
+  // 只有本机解析的地址才走 stale-direct；别的设备的地址（TikTok 实测换会话
+  // 就 403）排到最后，先让本机重解析一次，实在不行才拿它兜底。
+  if (video.playUrl.isNotEmpty && urlUsableHere) {
     ShortVideoPlayStats.noteNetwork(
       video.key,
       tiktok: platform == ShortVideoPlatform.tiktok,
@@ -486,6 +506,29 @@ Future<QueueMedia?> _resolveShortVideo(ShortVideo video, String cookie) async {
       );
     }
   }
+  // 最后的最后：只剩别的设备解析的地址（本机 cookie 不匹配，大概率 403），
+  // 本机重解析也没成，才拿它试一次，总比直接报错强。
+  if (video.playUrl.isNotEmpty) {
+    ShortVideoPlayStats.noteNetwork(
+      video.key,
+      tiktok: platform == ShortVideoPlatform.tiktok,
+    );
+    diagStreamChoice(
+      video: video,
+      kind: 'foreign-direct',
+      url: video.playUrl,
+      userAgent: playUa,
+      referer: platform.referer,
+      cookie: cookie,
+      expiresAt: video.playExpiresAt,
+    );
+    return QueueMedia(
+      url: video.playUrl,
+      userAgent: playUa,
+      referer: platform.referer,
+      cookie: cookie,
+    );
+  }
   return null;
 }
 
@@ -526,7 +569,8 @@ void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
     return;
   }
   if (video.playUrl == resolved.url &&
-      video.playExpiresAt == resolved.expiresAt) {
+      video.playExpiresAt == resolved.expiresAt &&
+      video.playUrlDevice == ShortVideoDevice.id) {
     return;
   }
   final platform = ShortVideoPlatform.fromId(video.platform);
@@ -538,6 +582,9 @@ void _rememberResolved(ShortVideo video, ShortVideoResolved resolved) {
     list[i] = list[i].copyWith(
       playUrl: resolved.url,
       playExpiresAt: resolved.expiresAt,
+      // 记下这条地址是哪台设备解析的：别的设备同步过去后靠它判断
+      // 「地址不属于我，得用本机会话重解析」（见 ShortVideo.urlUsableHere）。
+      playUrlDevice: ShortVideoDevice.id,
       // 条目自己没有时长（早期导入的 0 / 几百毫秒）时，把解析回来的真实时长
       // 学回去：下一次起播的「时长归属校验」就有依据，能挡住串台。
       durationMs: (list[i].durationMs <= 1000 && resolved.durationMs > 1000)

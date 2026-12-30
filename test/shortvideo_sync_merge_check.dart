@@ -1,4 +1,4 @@
-﻿// language: Dart, file: test/shortvideo_sync_merge_check.dart
+// language: Dart, file: test/shortvideo_sync_merge_check.dart
 //
 // 纯 Dart 自检（不依赖 Flutter，绕开本机 SDK 中文路径导致 flutter test 的
 // shader 编译崩溃）：模拟两台设备同步，锁住「好条目不被空壳盖掉」的不变量。
@@ -16,6 +16,7 @@ ShortVideo _v({
   String videoId = '',
   double updatedAt = 0,
   int playExpiresAt = 0,
+  String playUrlDevice = '',
 }) => ShortVideo(
   id: id,
   platform: platform,
@@ -27,6 +28,7 @@ ShortVideo _v({
   videoId: videoId,
   updatedAt: updatedAt,
   playExpiresAt: playExpiresAt,
+  playUrlDevice: playUrlDevice,
 );
 
 var _failed = 0;
@@ -112,6 +114,43 @@ void main() {
   check('douyin merge keeps duration', mDy.durationMs == 30000);
   check('douyin merge keeps videoId', mDy.videoId == 'v0200fg');
   check('douyin shell not an improvement', !shortVideoImproves(bDy, aDy));
+
+  // ── 2026-12-30：播放地址是「按设备会话签发」的，合并要按过期时间/归属选 ──
+  final urlOld = _v(
+    id: '7004',
+    playUrl: 'https://cdn.example/7004-old.mp4',
+    updatedAt: 900,
+    playExpiresAt: 1000,
+    playUrlDevice: 'devA',
+  );
+  final urlNew = _v(
+    id: '7004',
+    playUrl: 'https://cdn.example/7004-new.mp4',
+    updatedAt: 100,
+    playExpiresAt: 9000000000000,
+    playUrlDevice: 'devB',
+  );
+  // 时间新的那条地址更早过期 → 选过期更晚的
+  final mergedExpiry = mergeShortVideoPair(urlOld, urlNew);
+  check(
+    'merge picks later playExpiresAt',
+    mergedExpiry.playUrl == urlNew.playUrl &&
+        mergedExpiry.playExpiresAt == urlNew.playExpiresAt,
+    mergedExpiry.playUrl,
+  );
+  // 指定本机 devA → 优先本机解析的地址（哪怕过期更早）
+  final mergedOwn = mergeShortVideoPair(urlOld, urlNew, preferDevice: 'devA');
+  check(
+    'merge prefers device own url',
+    mergedOwn.playUrl == urlOld.playUrl &&
+        mergedOwn.playUrlDevice == 'devA',
+    mergedOwn.playUrl,
+  );
+  // 归属判定：本机能用；别机不能用；TikTok 没记设备也当别机（老数据）；抖音空设备放行
+  check('url usable: own device', urlOld.urlUsableHere('devA'));
+  check('url usable: other device', !urlOld.urlUsableHere('devB'));
+  check('url usable: legacy tiktok unknown', !aGood.urlUsableHere('devA'));
+  check('url usable: legacy douyin unknown', aDy.urlUsableHere('devA'));
 
   if (_failed > 0) {
     print('RESULT: FAIL ($_failed checks failed)');

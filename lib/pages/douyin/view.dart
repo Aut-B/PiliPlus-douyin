@@ -4,6 +4,7 @@ import 'package:PiliPlus/common/style.dart' show Style;
 import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
 import 'package:PiliPlus/pages/douyin/auto_cache.dart';
 import 'package:PiliPlus/pages/douyin/cache.dart';
+import 'package:PiliPlus/pages/douyin/device.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
@@ -498,6 +499,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
           final replaced = current.copyWith(
             playUrl: resolved.url.isNotEmpty ? resolved.url : null,
             playExpiresAt: resolved.expiresAt,
+            playUrlDevice: resolved.url.isNotEmpty ? ShortVideoDevice.id : null,
             cover: cover.isEmpty ? null : cover,
           );
           setState(() => _videos[index] = replaced);
@@ -519,6 +521,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         // 旧条目里那条坏的（空响应/过期）留着只会继续黑屏。
         playUrl: resolved.url.isNotEmpty ? resolved.url : null,
         playExpiresAt: resolved.expiresAt,
+        playUrlDevice: resolved.url.isNotEmpty ? ShortVideoDevice.id : null,
       );
       setState(() => _videos[index] = updated);
       ShortVideoRepo.save(platform, _videos);
@@ -840,7 +843,11 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
     );
     final added = <ShortVideo>[
       for (final video in result.videos)
-        if (_knownKeys.add(video.key)) video,
+        if (_knownKeys.add(video.key))
+          video.copyWith(
+            playUrlDevice:
+                video.playUrl.isNotEmpty ? ShortVideoDevice.id : null,
+          ),
     ];
     var updated = 0;
     for (final update in result.updates) {
@@ -1097,6 +1104,7 @@ class _ShortVideoFavoritesPageState extends State<ShortVideoFavoritesPage> {
         // 直接用，而不是靠 updatedAt 猜（那个值是「记录写入时间」，与
         // 签名何时失效无关，同步过的条目因此一直被误判成「新鲜」）。
         playExpiresAt: resolved.expiresAt,
+        playUrlDevice: ShortVideoDevice.id,
       );
       existing.insert(0, video);
       final written = ShortVideoRepo.save(target, existing);

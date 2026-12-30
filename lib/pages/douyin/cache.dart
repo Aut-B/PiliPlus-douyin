@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:PiliPlus/pages/douyin/device.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
@@ -353,6 +354,12 @@ abstract final class ShortVideoMediaCache {
       final target = await _fileFor(video);
       final errors = <String>[];
 
+      // 别的设备解析出来的直链是按那台设备的会话签发的（TikTok 实测换会话
+      // 就 403），拿来下载只会白等一次失败；先剔掉，让下面走本机重解析。
+      final usableUrls = video.urlUsableHere(ShortVideoDevice.id)
+          ? urls
+          : urls.where((u) => u != video.playUrl).toList(growable: false);
+
       final isTiktok = video.platform == 'tiktok';
       // 安卓没有 shortvideo_web 原生通道：TikTok 直接走 Dart 下载，
       // 不再先等一次注定 MissingPluginException 的原生调用。
@@ -370,7 +377,7 @@ abstract final class ShortVideoMediaCache {
           video,
           key: key,
           target: target,
-          urls: urls,
+          urls: usableUrls,
           userAgent: userAgent,
           referer: referer,
           cookie: cookie,
@@ -390,13 +397,13 @@ abstract final class ShortVideoMediaCache {
       // 下载器以前固定拿网页 UA，于是同一条直链「能播不能下」——用户实测
       // v16-webapp-prime.us.tiktok.com 播放成功、下载 403 就是这个。
       final nativeUa = _uaFor(
-        urls.isEmpty ? '' : urls.first,
+        usableUrls.isEmpty ? '' : usableUrls.first,
         userAgent,
         appUserAgent,
         platform: video.platform,
       );
       final nativePath = await ShortVideoWeb.nativeDownload(
-        urls: urls,
+        urls: usableUrls,
         destPath: target.path,
         userAgent: nativeUa,
         referer: referer,
@@ -476,7 +483,7 @@ abstract final class ShortVideoMediaCache {
       }
 
       // 三、Dart 兜底（抖音一直走这条也能成）。
-      for (final url in urls) {
+      for (final url in usableUrls) {
         if (url.isEmpty) continue;
         final dartUa = _uaFor(
           url,

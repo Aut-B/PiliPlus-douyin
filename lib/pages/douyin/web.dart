@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:PiliPlus/pages/douyin/device.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/pages/douyin/perf.dart';
@@ -1278,7 +1279,16 @@ abstract final class ShortVideoWeb {
       platform,
       result.videos.map((e) => e.key).toList(),
     );
-    ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...result.videos]);
+    // 抓取到的直链是本机页面会话签发的，打上本机标记：同步到别的设备后
+    // 对方一看 device 不是自己就会重新解析，而不是拿这条去撞 403。
+    final ingested = result.videos
+        .map(
+          (e) => e.copyWith(
+            playUrlDevice: e.playUrl.isNotEmpty ? ShortVideoDevice.id : null,
+          ),
+        )
+        .toList();
+    ShortVideoRepo.save(platform, <ShortVideo>[...existing, ...ingested]);
     ingestAddedTotal += result.videos.length;
     ingestSkippedTotal += result.skipped;
     ingestAddedByPlatform[platform.id] =

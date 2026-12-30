@@ -262,6 +262,7 @@ class ShortVideo {
     this.videoId = '',
     this.updatedAt = 0,
     this.playExpiresAt = 0,
+    this.playUrlDevice = '',
   });
 
   final String id;
@@ -283,6 +284,16 @@ class ShortVideo {
   /// 同步/去重/补封面都会改它；这里只记 CDN 签名什么时候失效。
   /// 播放路径用它判断能不能直接用这条地址，不再靠写入时间猜。
   final int playExpiresAt;
+
+  /// 这条 `playUrl` 是哪台设备解析出来的（本机安装 id，空 = 旧版本写的未知）。
+  ///
+  /// 2026-12-30 实测：TikTok 的签名直链和页面下发的 `tt_chain_token` 会话
+  /// cookie 是绑死的——同一视频，会话 1 的地址 + 会话 1 的 token 是 206，
+  /// 换成会话 2 的 token 立刻 403。所以 A 机解析的地址同步到 B 机之后
+  /// 不能直接播/缓存（B 的 cookie 罐里是另一套会话），必须在 B 机重新解析。
+  /// 有了这个字段，B 机一看 `playUrlDevice != 本机` 就知道这条地址不属于
+  /// 自己，不用先拿它去撞一次 403 再等看门狗救场。
+  final String playUrlDevice;
 
   /// 不带过期签名的播放地址；没有 `videoId` 时返回 null。
   ///
@@ -326,6 +337,21 @@ class ShortVideo {
   String get resolveId {
     if (platform == 'tiktok') return id.isNotEmpty ? id : videoId;
     return videoId.isNotEmpty ? videoId : id;
+  }
+
+  /// 这条 `playUrl` 能不能在本机直接拿来播 / 下载。
+  ///
+  /// * 地址为空 → 不能；
+  /// * 本机 id 取不到（存储还没就绪）→ 不拦，维持旧行为；
+  /// * `playUrlDevice` 是本机 → 能；
+  /// * 没记设备（旧版本写的）→ TikTok 一律当作别的设备（它的地址和会话
+  ///   cookie 绑死，实测换会话就是 403），抖音仍按旧行为放行；
+  /// * 记的是别的设备 → 不能。
+  bool urlUsableHere(String deviceId) {
+    if (playUrl.trim().isEmpty) return false;
+    if (deviceId.isEmpty) return true;
+    if (playUrlDevice.isNotEmpty) return playUrlDevice == deviceId;
+    return platform != 'tiktok';
   }
 
   /// 这条是否还「没解析完整」，列表据此标「未解析」。
@@ -388,6 +414,7 @@ class ShortVideo {
     String? videoId,
     double? updatedAt,
     int? playExpiresAt,
+    String? playUrlDevice,
     /// 显式把地址清空（配合 [playExpiresAt] 归零）。
     ///
     /// `playUrl: null` 走的是「不改」，没法表达「清掉」，所以另开一个开关。
@@ -404,6 +431,7 @@ class ShortVideo {
     videoId: videoId ?? this.videoId,
     updatedAt: updatedAt ?? this.updatedAt,
     playExpiresAt: clearPlayUrl ? 0 : (playExpiresAt ?? this.playExpiresAt),
+    playUrlDevice: clearPlayUrl ? '' : (playUrlDevice ?? this.playUrlDevice),
   );
 
   Map<String, dynamic> toJson() => {
@@ -417,6 +445,7 @@ class ShortVideo {
     'videoID': videoId,
     'updatedAt': updatedAt,
     'playExpiresAt': playExpiresAt,
+    'playUrlDevice': playUrlDevice,
   };
 
   factory ShortVideo.fromJson(Map<String, dynamic> json) {
@@ -434,6 +463,7 @@ class ShortVideo {
       videoId: '${json['videoID'] ?? json['videoId'] ?? ''}',
       updatedAt: (json['updatedAt'] as num?)?.toDouble() ?? 0,
       playExpiresAt: (json['playExpiresAt'] as num?)?.toInt() ?? 0,
+      playUrlDevice: '${json['playUrlDevice'] ?? ''}',
     );
   }
 
@@ -961,21 +991,62 @@ class ShortVideoSyncDocument {
 ///
 /// 现在每个字段各取更完整的一侧：有 playUrl/cover/desc/author/durationMs
 /// 的一侧胜出，updatedAt 取两者较大值（避免重复推），绝不降级。
-ShortVideo mergeShortVideoPair(ShortVideo a, ShortVideo b) {
+///
+/// 播放地址再单独加一层：地址是按设备会话签发的（见 [ShortVideo.playUrlDevice]），
+/// 所以两侧都有地址时——
+/// 1. [preferDevice] 给了本机 id：优先本机解析的那条（别机地址在本机必然 403）；
+/// 2. 都不是本机（或未知）：选 `playExpiresAt` 更晚的那条（0 视为未知排最后）；
+/// 3. 打平才按 `updatedAt` 新的那条。
+/// 这样「B 机刚重解析出来的新地址」不会被 A 机更早、更旧的地址盖回去。
+ShortVideo mergeShortVideoPair(
+  ShortVideo a,
+  ShortVideo b, {
+  String preferDevice = '',
+}) {
   final aNewer = a.updatedAt >= b.updatedAt;
   final newer = aNewer ? a : b;
   final older = aNewer ? b : a;
   String pick(String x, String y) => x.trim().isNotEmpty ? x : y;
-  final useNewerUrl = newer.playUrl.trim().isNotEmpty;
-  final playUrl = useNewerUrl ? newer.playUrl : older.playUrl;
-  final playExpiresAt = useNewerUrl ? newer.playExpiresAt : older.playExpiresAt;
+
+  final aHasUrl = a.playUrl.trim().isNotEmpty;
+  final bHasUrl = b.playUrl.trim().isNotEmpty;
+  ShortVideo urlSide;
+  if (aHasUrl && bHasUrl) {
+    if (a.playUrl == b.playUrl) {
+      urlSide = a.playExpiresAt >= b.playExpiresAt ? a : b;
+    } else {
+      final aOwn =
+          preferDevice.isNotEmpty && a.playUrlDevice == preferDevice;
+      final bOwn =
+          preferDevice.isNotEmpty && b.playUrlDevice == preferDevice;
+      if (aOwn != bOwn) {
+        urlSide = aOwn ? a : b;
+      } else {
+        final aScore = a.playExpiresAt > 0 ? a.playExpiresAt : -1;
+        final bScore = b.playExpiresAt > 0 ? b.playExpiresAt : -1;
+        if (aScore != bScore) {
+          urlSide = aScore > bScore ? a : b;
+        } else {
+          urlSide = aNewer ? a : b;
+        }
+      }
+    }
+  } else if (aHasUrl) {
+    urlSide = a;
+  } else if (bHasUrl) {
+    urlSide = b;
+  } else {
+    urlSide = newer;
+  }
+
   return newer.copyWith(
     desc: pick(newer.desc, older.desc),
     author: pick(newer.author, older.author),
     cover: ShortVideo.thumbnailCover(pick(newer.cover, older.cover)),
     durationMs: newer.durationMs > 0 ? newer.durationMs : older.durationMs,
-    playUrl: playUrl,
-    playExpiresAt: playExpiresAt,
+    playUrl: urlSide.playUrl,
+    playExpiresAt: urlSide.playExpiresAt,
+    playUrlDevice: urlSide.playUrlDevice,
     videoId: pick(newer.videoId, older.videoId),
     updatedAt: newer.updatedAt >= older.updatedAt
         ? newer.updatedAt
@@ -1019,8 +1090,9 @@ bool shortVideoImproves(ShortVideo next, ShortVideo prev) {
 /// 按 `platform:id` 取并集；同一条目字段级取更完整的一侧（见 [mergeShortVideoPair]）。
 List<ShortVideo> mergeShortVideos(
   List<ShortVideo> local,
-  List<ShortVideo> remote,
-) {
+  List<ShortVideo> remote, {
+  String preferDevice = '',
+}) {
   final order = <String>[];
   final byKey = <String, ShortVideo>{};
 
@@ -1032,7 +1104,11 @@ List<ShortVideo> mergeShortVideos(
       order.add(key);
       continue;
     }
-    byKey[key] = mergeShortVideoPair(existing, video);
+    byKey[key] = mergeShortVideoPair(
+      existing,
+      video,
+      preferDevice: preferDevice,
+    );
   }
 
   return order.map((key) => byKey[key]!).toList();

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:PiliPlus/pages/douyin/cache.dart';
+import 'package:PiliPlus/pages/douyin/device.dart';
 import 'package:PiliPlus/pages/douyin/diag_probe.dart';
 import 'package:PiliPlus/pages/douyin/models.dart';
 import 'package:PiliPlus/utils/storage.dart';
@@ -510,9 +511,14 @@ abstract final class ShortVideoSync {
         final existing = byKey[entry.key];
         // 字段级取更完整的一侧：别的设备新解析的空壳条目（无封面/无直链）
         // 不能把快照里原本能播的那条冲掉（见 mergeShortVideoPair）。
+        // preferDevice：播放地址按设备会话签发，本机解析的那条优先。
         byKey[entry.key] = existing == null
             ? entry.value
-            : mergeShortVideoPair(entry.value, existing);
+            : mergeShortVideoPair(
+                entry.value,
+                existing,
+                preferDevice: ShortVideoDevice.id,
+              );
       }
       for (final entry in delta.deletes.entries) {
         final existing = byKey[entry.key];
@@ -569,7 +575,11 @@ abstract final class ShortVideoSync {
     final remoteActive = remote.items
         .where((e) => !deleted.contains(e.key))
         .toList(growable: false);
-    final merged = mergeShortVideos(localActive, remoteActive);
+    final merged = mergeShortVideos(
+      localActive,
+      remoteActive,
+      preferDevice: ShortVideoDevice.id,
+    );
     // 没有新增 / 删除 / 更新的旧条目时不再整份重写本地缓存：抓取和同步都
     // 只处理变化项。首次接入或从别的设备拉到新条目时 merged 才会不同。
     final localChanged = !_sameVideos(local, merged);
@@ -674,6 +684,8 @@ abstract final class ShortVideoSync {
           x.cover != y.cover ||
           x.durationMs != y.durationMs ||
           x.playUrl != y.playUrl ||
+          x.playExpiresAt != y.playExpiresAt ||
+          x.playUrlDevice != y.playUrlDevice ||
           x.videoId != y.videoId ||
           x.updatedAt != y.updatedAt) {
         return false;
