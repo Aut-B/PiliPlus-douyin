@@ -2142,6 +2142,20 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
               platform: self.platform
             )
             if jp.source.hasPrefix("json") { foundMeta.idVerified = true }
+          } else if let embedded = ShortVideoPlayResolver.extractUniversalData(text),
+                    let jp = ShortVideoPlayResolver.pickItemJSON(embedded, self.videoId) {
+            // 2026-12-31：页面是 HTML，整页 JSONSerialization 会失败；而按
+            // `"id":"<id>"` 截窗口时，紧接着的 `"video":{"id":"<同一 id>"}`
+            // 会让窗口只剩 ~150 字符，把 250 字符后的 playAddr 裁掉（实测
+            // 168KB 页面 200、pick=none）。真实数据在
+            // `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">` 的 JSON 里，
+            // 先把它抽出来再按 id 找 item。
+            picked = jp
+            foundMeta = ShortVideoPlayResolver.parseMeta(
+              embedded,
+              platform: self.platform
+            )
+            if jp.source.hasPrefix("json") { foundMeta.idVerified = true }
           }
         }
         let scopeNeeded = self.platform == "tiktok"
@@ -3083,6 +3097,33 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     pickDetailed(text)?.url
   }
 
+  /// 从 HTML 页面里抽 `__UNIVERSAL_DATA_FOR_REHYDRATION__` 的 JSON 文本。
+  ///
+  /// 2026-12-31 实测：TikTok 视频页是 HTML（155KB），结构化数据在
+  /// `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">`
+  /// 里，不是整页 JSON；不抽出来，整页 JSONSerialization 必失败。
+  static func extractUniversalData(_ text: String) -> String? {
+    let markers = [
+      "id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\"",
+      "id='__UNIVERSAL_DATA_FOR_REHYDRATION__'",
+    ]
+    for marker in markers {
+      guard let r = text.range(of: marker) else { continue }
+      guard let gt = text.range(
+        of: ">",
+        range: r.upperBound..<text.endIndex
+      ) else { continue }
+      guard let end = text.range(
+        of: "</script>",
+        range: gt.upperBound..<text.endIndex
+      ) else { continue }
+      let json = String(text[gt.upperBound..<end.lowerBound])
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if !json.isEmpty { return json }
+    }
+    return nil
+  }
+
   /// 结构化取对象：把响应体当 JSON 解析，递归找 `id/awemeId/itemId == 期望 id`
   /// 的那个 item，再从 `video.playAddr` / `play_addr.url_list` /
   /// `bitrateInfo[].PlayAddr.UrlList` 取播放地址。
@@ -3177,9 +3218,18 @@ final class ShortVideoPlayResolver: NSObject, WKScriptMessageHandler, WKNavigati
     guard let hit = best else { return nil }
     var window = String(text[hit.lowerBound...].prefix(20000))
     // 截到下一个对象的 id 键，避免窗口跨进下一条、把别人的 playAddr 抓进来。
-    let afterKey = window.index(window.startIndex, offsetBy: min(32, window.count))
-    if let next = window.range(of: "\"id\":", range: afterKey..<window.endIndex) {
+    // 同一视频的 id（itemStruct 后紧跟 `"video":{"id":"<同一 id>"}`）不算新对象，
+    // 必须跳过——否则窗口只剩 ~150 字符、把 250 字符处的 playAddr 裁掉，
+    // 实测 168KB 页面 200 却 pick=none（2026-12-31）。
+    var search = window.index(window.startIndex, offsetBy: min(32, window.count))
+    while let next = window.range(of: "\"id\":", range: search..<window.endIndex) {
+      let tail = window[next.upperBound...].drop { $0 == " " }
+      if tail.hasPrefix("\"\(expectedId)\"") {
+        search = next.upperBound
+        continue
+      }
       window = String(window[..<next.lowerBound])
+      break
     }
     return window.isEmpty ? nil : window
   }

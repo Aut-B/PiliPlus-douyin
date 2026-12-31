@@ -210,7 +210,10 @@ abstract final class TikTokDartResolver {
         // 和原生侧同一条规矩：只从「属于这条 id」的对象里取，避免拿到推荐流
         // 第一条别人的视频（2026-12-10 iPad 实测：重解析多少次都是同一支错片）。
         // 先走结构化 JSON（按 id 挑对象）；拿不到再退回按 id 裁文本窗口。
-        final byJson = pickItemByJson(text, videoId);
+        final byJson = pickItemByJson(
+          _extractUniversalData(text) ?? text,
+          videoId,
+        ) ?? pickItemByJson(text, videoId);
         if (byJson != null) {
           resolved = byJson;
           reason = 'ok';
@@ -357,6 +360,28 @@ abstract final class TikTokDartResolver {
   /// 要么落到别处，「偶尔对、多数错」就是这么来的（2026-12-12/14 用户实测）。
   ///
   /// 解析不出 JSON（页面是 HTML 壳）就返回 null，由调用方判未解析。
+  /// 从 HTML 页面里抽 `__UNIVERSAL_DATA_FOR_REHYDRATION__` 的 JSON 文本。
+  ///
+  /// 2026-12-31 实测：TikTok 视频页是 HTML，结构化数据在
+  /// `<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">`
+  /// 里，整页 `jsonDecode` 必失败。抽出来再按 id 找 item。
+  static String? _extractUniversalData(String html) {
+    for (final marker in const <String>[
+      'id="__UNIVERSAL_DATA_FOR_REHYDRATION__"',
+      "id='__UNIVERSAL_DATA_FOR_REHYDRATION__'",
+    ]) {
+      final at = html.indexOf(marker);
+      if (at < 0) continue;
+      final gt = html.indexOf('>', at + marker.length);
+      if (gt < 0) continue;
+      final end = html.indexOf('</script>', gt + 1);
+      if (end < 0) continue;
+      final json = html.substring(gt + 1, end).trim();
+      if (json.isNotEmpty) return json;
+    }
+    return null;
+  }
+
   static ShortVideoResolved? pickItemByJson(String body, String videoId) {
     if (videoId.isEmpty) return null;
     Object? root;
@@ -479,8 +504,19 @@ abstract final class TikTokDartResolver {
     if (best < 0) return null;
     final rest = text.substring(best);
     final window = rest.length > 20000 ? rest.substring(0, 20000) : rest;
-    final next = window.indexOf('"id":', 32);
-    return next > 0 ? window.substring(0, next) : window;
+    var from = 32;
+    while (true) {
+      final next = window.indexOf('"id":', from);
+      if (next < 0) return window;
+      final tail = window.substring(next + 5).trimLeft();
+      if (tail.startsWith('"$videoId"')) {
+        // 同一视频的 id（itemStruct 后紧跟 "video":{"id":"<同一 id>"}）不是
+        // 新对象，继续往后找；否则窗口在 playAddr 之前就被切掉。
+        from = next + 5;
+        continue;
+      }
+      return window.substring(0, next);
+    }
   }
 
   /// 从页面里取 `playAddr`（camelCase），反转义后要求是 http + `/video/tos/`。
